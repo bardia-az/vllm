@@ -88,6 +88,10 @@ class RejectionSampler:
         if watermark_key is not None:
             assert isinstance(sampler, GPUWatermarkSampler)
         self.num_speculative_steps = spec_config.num_speculative_tokens
+        if spec_config.dflex_tree is not None:
+            self.num_speculative_steps = spec_config.dflex_tree.node_capacity(
+                self.num_speculative_steps
+            )
         self.enable_adaptive_verification = spec_config.enable_adaptive_verification
         rejection_sample_method = spec_config.rejection_sample_method
         self.use_block_verification: bool = False

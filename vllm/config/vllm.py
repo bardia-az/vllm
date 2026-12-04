@@ -615,7 +615,10 @@ class VllmConfig:
             self.speculative_config is not None
             and self.speculative_config.num_speculative_tokens is not None
         ):
-            return self.speculative_config.num_speculative_tokens
+            width = self.speculative_config.num_speculative_tokens
+            if self.speculative_config.dflex_tree is not None:
+                return self.speculative_config.dflex_tree.node_capacity(width)
+            return width
         if (
             self.diffusion_config is not None
             and self.diffusion_config.canvas_length is not None
@@ -637,6 +640,9 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if speculative_config is None:
             return 0
+        if speculative_config.dflex_tree is not None:
+            # Only the blind pass writes speculative drafter KV to paged storage.
+            return speculative_config.num_speculative_tokens
         if speculative_config.use_dflash():
             # DFlash requires an extra lookahead slot since it uses in-fill-style
             # decoding instead of standard next-token sampling, so it has a query
@@ -1403,6 +1409,16 @@ class VllmConfig:
             and self.parallel_config.enable_dbo
             and self.parallel_config.all2all_backend == "deepep_high_throughput"
         )
+
+        if self.speculative_config and self.speculative_config.dflex_tree:
+            if (
+                current_platform.device_type != "npu"
+                or not self.use_v2_model_runner
+            ):
+                raise ValueError("dflex_tree requires the Ascend V2 model runner")
+            if self.scheduler_config.async_scheduling:
+                raise ValueError("dflex_tree requires synchronous scheduling")
+            self.scheduler_config.async_scheduling = False
 
         if self.scheduler_config.async_scheduling:
             # Async scheduling explicitly enabled, hard fail any incompatibilities.

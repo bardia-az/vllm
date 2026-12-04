@@ -372,11 +372,48 @@ def _validate_qwen3_omni_dspark(
 
 
 @config
+class DFlexTreeConfig:
+    """Revealed-prefix serving for causal DFlex checkpoints."""
+
+    num_rejection_points: int = Field(default=2, gt=0)
+    """Maximum number of ranked boundary events, including an eligible full block."""
+    num_correction_candidates: int = Field(default=2, gt=0)
+    """Number of AR tokens tried at each selected rejection point."""
+    max_verify_depth: int | None = Field(default=None, gt=0)
+    """Maximum proposed tokens on one path, excluding the anchor and target bonus."""
+    max_verify_nodes: int | None = Field(default=None, gt=0)
+    """Maximum distinct target proposal rows, excluding the anchor."""
+    always_verify_original: bool = False
+    """Reserve the blind path before allocating nodes to repairs."""
+    rank_full_block: bool = True
+    """Allow survival through the entire blind block to win a boundary slot."""
+    skip_original_correction: bool = False
+    """Exclude the original token when selecting corrections."""
+    log_rounds: bool = False
+    """Log per-request tree sizes, acceptance and stage timings for validation."""
+
+    def node_capacity(self, block_size: int) -> int:
+        depth = self.max_verify_depth or block_size
+        bound = (
+            min(block_size, self.num_rejection_points)
+            * self.num_correction_candidates
+            * depth
+        )
+        if self.rank_full_block and self.num_rejection_points > block_size:
+            bound += depth
+        if self.always_verify_original:
+            bound += min(block_size, depth)
+        return min(bound, self.max_verify_nodes or bound)
+
+
+@config
 class SpeculativeConfig:
     """Configuration for speculative decoding."""
 
     enforce_eager: bool | None = None
     """Override the default enforce_eager from model_config"""
+    dflex_tree: DFlexTreeConfig | None = None
+    """Enable packed AR-scored repair branches for the Ascend V2 eager runner."""
     # General speculative decoding control
     num_speculative_tokens: int = Field(default=None, gt=0)  # type: ignore[assignment]
     """The number of speculative tokens, if provided. It will default to the
@@ -619,6 +656,8 @@ class SpeculativeConfig:
             "dspark",
         )
         factors.append(uses_aux_hidden_states)
+        if self.dflex_tree is not None:
+            factors.append(repr(self.dflex_tree))
 
         if self.draft_model_config is not None:
             factors.append(self.draft_model_config.compute_hash())
@@ -1793,6 +1832,28 @@ class SpeculativeConfig:
                 "Expected num_speculative_tokens to be greater "
                 f"than zero ({self.num_speculative_tokens})."
             )
+
+        if self.dflex_tree is not None:
+            tree = self.dflex_tree
+            width = self.num_speculative_tokens
+            if self.method != "dflex" or self.draft_sample_method != "greedy":
+                raise ValueError("dflex_tree requires method=dflex and greedy drafting")
+            if (
+                self.rejection_sample_method != "standard"
+                or self.enable_adaptive_verification
+                or self.num_speculative_tokens_per_batch_size
+            ):
+                raise ValueError(
+                    "dflex_tree requires standard, fixed-budget verification"
+                )
+            if (tree.max_verify_depth or width) > 2 * width:
+                raise ValueError("max_verify_depth exceeds two DFlex blocks")
+            if tree.always_verify_original and tree.node_capacity(width) < min(
+                width, tree.max_verify_depth or width
+            ):
+                raise ValueError(
+                    "max_verify_nodes cannot hold the reserved original path"
+                )
 
         if self.rejection_sample_method == "synthetic":
             # Consolidate to per-position rates

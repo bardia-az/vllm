@@ -111,3 +111,31 @@ def test_dflash_scheduling_unchanged(tmp_path) -> None:
     assert not cfg.speculative_config.use_dflex()
     assert cfg.speculative_config.parallel_drafting
     assert cfg.num_lookahead_tokens == 16
+
+
+def test_tree_scheduler_and_drafter_use_separate_widths(tmp_path) -> None:
+    from vllm.config.speculative import DFlexTreeConfig
+
+    cfg = _vllm_config(tmp_path, "dflex")
+    spec = cfg.speculative_config
+    spec.dflex_tree = DFlexTreeConfig(max_verify_depth=24, max_verify_nodes=40)
+    spec._verify_args()
+    assert spec.num_speculative_tokens == cfg.num_lookahead_tokens == 15
+    assert cfg.num_speculative_tokens == 40
+    assert cfg.uniform_decode_query_len == 41
+
+
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ({"max_verify_depth": 31}, "two DFlex blocks"),
+        ({"max_verify_nodes": 14, "always_verify_original": True}, "reserved original"),
+    ],
+)
+def test_tree_invalid_limits(tmp_path, options, error):
+    from vllm.config.speculative import DFlexTreeConfig
+
+    spec = _vllm_config(tmp_path, "dflex").speculative_config
+    spec.dflex_tree = DFlexTreeConfig(**options)
+    with pytest.raises(ValueError, match=error):
+        spec._verify_args()

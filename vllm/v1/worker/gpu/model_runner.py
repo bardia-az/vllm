@@ -1074,6 +1074,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _remove_request(self, req_id: str) -> bool:
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
+        if self.speculative_config and self.speculative_config.dflex_tree:
+            self.speculator.discard_request(req_id)
         self.model_state.remove_request(req_id)
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
@@ -1130,6 +1132,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             prompt_len = new_req_data.prompt_len
             sampling_params = new_req_data.sampling_params
+            if self.speculative_config and self.speculative_config.dflex_tree:
+                self.speculator.register_request(new_req_data)
             self.req_states.add_request(
                 req_id=req_id,
                 prompt_len=prompt_len,
@@ -1535,6 +1539,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = self.model.compute_logits(sample_hidden_states)
 
+        if self.speculative_config and self.speculative_config.dflex_tree:
+            self.speculator.select_target_path(input_batch, logits)
+
         if grammar_output is not None:
             # Apply grammar bitmask to the logits in-place.
             assert self.structured_outputs_worker is not None
@@ -1822,6 +1829,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
 
+        if (
+            not dummy_run
+            and self.speculative_config
+            and self.speculative_config.dflex_tree
+        ):
+            self.speculator.prepare_tree_verification(input_batch, attn_metadata)
+
         input_ids = input_batch.input_ids
         inputs_embeds = None
         ec_connector_output = None
@@ -2049,6 +2063,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        if self.speculative_config and self.speculative_config.dflex_tree:
+            self.speculator.compact_features(draft_hidden_states, aux_hidden_states)
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2182,6 +2198,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return async_output
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        if self.speculative_config and self.speculative_config.dflex_tree:
+            return self.speculator.scheduled_trees
         return self.draft_tokens_handler.get_draft_tokens()
 
     @torch.inference_mode()
