@@ -125,10 +125,27 @@ def test_tree_scheduler_and_drafter_use_separate_widths(tmp_path) -> None:
     assert cfg.uniform_decode_query_len == 41
 
 
+def test_tree_scoring_and_redrafting_are_independent():
+    from vllm.config.speculative import DFlexTreeConfig
+
+    default = DFlexTreeConfig()
+    assert default.scoring_method == "ar-prefix"
+    assert default.redraft_method == "ar-correction"
+    for scoring in ("ar-prefix", "diffusion-prefix"):
+        for redraft, capacity in [("ar-correction", 120), ("suffix", 60)]:
+            tree = DFlexTreeConfig(
+                scoring_method=scoring,
+                redraft_method=redraft,
+                num_rejection_points=4,
+            )
+            assert tree.node_capacity(15) == capacity
+
+
 @pytest.mark.parametrize(
     ("options", "error"),
     [
         ({"max_verify_depth": 31}, "two DFlex blocks"),
+        ({"redraft_method": "suffix", "max_verify_depth": 16}, "one DFlex block"),
         ({"max_verify_nodes": 14, "always_verify_original": True}, "reserved original"),
     ],
 )

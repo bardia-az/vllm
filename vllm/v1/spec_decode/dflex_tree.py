@@ -68,19 +68,34 @@ def verification_tree(anchor, paths, budget, original=()):
     return tree
 
 
-def rank_events(
-    logits, blind, cut_count, correction_count, *, rank_full, skip_original
-):
-    """FP32 log survival. Never subtract a rounded match probability from one."""
+def rejection_log_odds(logits, blind):
+    """FP32 log(P(other) / P(blind)), including when P(blind) rounds to one."""
     import torch
-    from torch.nn import functional as F
 
-    # Clone before excluding the blind token, even if the supplied logits are FP32.
-    alternatives = logits.float().clone()
+    alternatives = logits.to(dtype=torch.float32, copy=True)
     ids = blind.long().unsqueeze(1)
     match = alternatives.gather(1, ids).squeeze(1)
     alternatives.scatter_(1, ids, -torch.inf)
-    delta = torch.logsumexp(alternatives, dim=1) - match
+    return torch.logsumexp(alternatives, dim=1) - match
+
+
+def rank_events(
+    logits,
+    blind,
+    cut_count,
+    correction_count,
+    *,
+    rank_full,
+    skip_original,
+    blind_log_odds=None,
+):
+    """Rank first-rejection events and optionally attach AR correction tokens."""
+    import torch
+    from torch.nn import functional as F
+
+    delta = blind_log_odds
+    if delta is None:
+        delta = rejection_log_odds(logits, blind)
     log_match = -F.softplus(delta)
     log_miss = -F.softplus(-delta)
     survival = torch.cat((log_match.new_zeros(1), log_match.cumsum(0)))
@@ -88,10 +103,14 @@ def rank_events(
     if rank_full:
         scores = torch.cat((scores, survival[-1:]))
     order = torch.argsort(scores, descending=True, stable=True)[:cut_count]
+    if correction_count == 0:
+        return order[:, None].tolist()
     positions = order.clamp_max(len(blind) - 1)
-    candidates = (alternatives if skip_original else logits)[positions].clone()
+    candidates = logits[positions]
     if correction_count > candidates.size(1) - int(skip_original):
         raise ValueError("DFlex correction count exceeds the available vocabulary")
+    if skip_original:
+        candidates.scatter_(1, blind[positions, None].long(), -torch.inf)
     # argmax returns the lowest token ID on a tie. Only materialize selected rows.
     ranked = []
     for _ in range(correction_count):
@@ -112,11 +131,14 @@ def refill_tree(anchor, blind, events, mask_id, block_size, depth, stop_ids):
     refills = []
     for cut, *tokens in events:
         full = cut == len(blind)
-        prefixes = (
-            [blind]
-            if full
-            else [blind[:cut] + [token] for token in tokens if token >= 0]
-        )
+        if not tokens and cut == 0:
+            # Masking the whole suffix recreates the original blind pass.
+            refills.append(Refill(blind, []))
+            continue
+        if full or not tokens:
+            prefixes = [blind[:cut]]
+        else:
+            prefixes = [blind[:cut] + [token] for token in tokens if token >= 0]
         for prefix in prefixes:
             prefix = truncate_at_stop(prefix, stop_ids)
             node = 0

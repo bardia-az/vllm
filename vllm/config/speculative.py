@@ -391,14 +391,17 @@ class DFlexTreeConfig:
     """Exclude the original token when selecting corrections."""
     log_rounds: bool = False
     """Log per-request tree sizes, acceptance and stage timings for validation."""
+    scoring_method: Literal["ar-prefix", "diffusion-prefix"] = "ar-prefix"
+    """Score cuts from a causal pass over the blind tokens or the blind pass itself."""
+    redraft_method: Literal["ar-correction", "suffix"] = "ar-correction"
+    """Insert AR correction candidates, or refill the masked suffix of one block."""
 
     def node_capacity(self, block_size: int) -> int:
         depth = self.max_verify_depth or block_size
-        bound = (
-            min(block_size, self.num_rejection_points)
-            * self.num_correction_candidates
-            * depth
-        )
+        branches = self.num_correction_candidates
+        if self.redraft_method == "suffix":
+            branches = 1
+        bound = min(block_size, self.num_rejection_points) * branches * depth
         if self.rank_full_block and self.num_rejection_points > block_size:
             bound += depth
         if self.always_verify_original:
@@ -413,7 +416,7 @@ class SpeculativeConfig:
     enforce_eager: bool | None = None
     """Override the default enforce_eager from model_config"""
     dflex_tree: DFlexTreeConfig | None = None
-    """Enable packed AR-scored repair branches for the Ascend V2 eager runner."""
+    """Enable packed revealed-prefix branches for the Ascend V2 eager runner."""
     # General speculative decoding control
     num_speculative_tokens: int = Field(default=None, gt=0)  # type: ignore[assignment]
     """The number of speculative tokens, if provided. It will default to the
@@ -1848,6 +1851,8 @@ class SpeculativeConfig:
                 )
             if (tree.max_verify_depth or width) > 2 * width:
                 raise ValueError("max_verify_depth exceeds two DFlex blocks")
+            if tree.redraft_method == "suffix" and (tree.max_verify_depth or 0) > width:
+                raise ValueError("suffix redrafting is bounded by one DFlex block")
             if tree.always_verify_original and tree.node_capacity(width) < min(
                 width, tree.max_verify_depth or width
             ):
