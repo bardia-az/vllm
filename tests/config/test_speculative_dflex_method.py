@@ -141,12 +141,30 @@ def test_tree_scoring_and_redrafting_are_independent():
             assert tree.node_capacity(15) == capacity
 
 
+@pytest.mark.parametrize("scoring", ["ar-prefix", "diffusion-prefix"])
+@pytest.mark.parametrize("redraft", ["ar-correction", "suffix"])
+def test_ssd_scheduler_reserves_only_the_linear_block(tmp_path, scoring, redraft):
+    from vllm.config.speculative import DFlexTreeConfig
+
+    cfg = _vllm_config(tmp_path, "dflex")
+    cfg.speculative_config.dflex_tree = DFlexTreeConfig(
+        mode="ssd", num_rejection_points=4, num_correction_candidates=3,
+        successor_length=8, scoring_method=scoring, redraft_method=redraft,
+    )
+    cfg.speculative_config._verify_args()
+    assert cfg.num_speculative_tokens == cfg.num_lookahead_tokens == 15
+    assert cfg.uniform_decode_query_len == 16
+
+
 @pytest.mark.parametrize(
     ("options", "error"),
     [
         ({"max_verify_depth": 31}, "two DFlex blocks"),
         ({"redraft_method": "suffix", "max_verify_depth": 16}, "one DFlex block"),
         ({"max_verify_nodes": 14, "always_verify_original": True}, "reserved original"),
+        ({"mode": "ssd", "successor_length": 16}, "trained block width"),
+        ({"mode": "ssd", "max_verify_nodes": 30}, "linear verification"),
+        ({"successor_length": 8}, "requires DFlex SSD"),
     ],
 )
 def test_tree_invalid_limits(tmp_path, options, error):

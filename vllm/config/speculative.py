@@ -375,6 +375,10 @@ def _validate_qwen3_omni_dspark(
 class DFlexTreeConfig:
     """Revealed-prefix serving for causal DFlex checkpoints."""
 
+    mode: Literal["tree", "ssd"] = "tree"
+    """Verify a packed tree now, or cache successors while verifying one chain."""
+    successor_length: int | None = Field(default=None, gt=0)
+    """Maximum SSD proposal tokens after the guessed target token (default: block size)."""
     num_rejection_points: int = Field(default=2, gt=0)
     """Maximum number of ranked boundary events, including an eligible full block."""
     num_correction_candidates: int = Field(default=2, gt=0)
@@ -391,12 +395,16 @@ class DFlexTreeConfig:
     """Exclude the original token when selecting corrections."""
     log_rounds: bool = False
     """Log per-request tree sizes, acceptance and stage timings for validation."""
+    profile_ssd_rounds: bool = False
+    """Emit structured SSD outcomes and NPU stream-event intervals for diagnostics."""
     scoring_method: Literal["ar-prefix", "diffusion-prefix"] = "ar-prefix"
     """Score cuts from a causal pass over the blind tokens or the blind pass itself."""
     redraft_method: Literal["ar-correction", "suffix"] = "ar-correction"
     """Insert AR correction candidates, or refill the masked suffix of one block."""
 
     def node_capacity(self, block_size: int) -> int:
+        if self.mode == "ssd":
+            return block_size
         depth = self.max_verify_depth or block_size
         branches = self.num_correction_candidates
         if self.redraft_method == "suffix":
@@ -1851,6 +1859,17 @@ class SpeculativeConfig:
                 )
             if (tree.max_verify_depth or width) > 2 * width:
                 raise ValueError("max_verify_depth exceeds two DFlex blocks")
+            if tree.mode == "ssd":
+                if (
+                    tree.max_verify_depth is not None
+                    or tree.max_verify_nodes is not None
+                    or tree.always_verify_original
+                ):
+                    raise ValueError("DFlex SSD requires linear verification")
+                if (tree.successor_length or width) > width:
+                    raise ValueError("SSD successor_length exceeds the trained block width")
+            elif tree.successor_length is not None:
+                raise ValueError("successor_length requires DFlex SSD")
             if tree.redraft_method == "suffix" and (tree.max_verify_depth or 0) > width:
                 raise ValueError("suffix redrafting is bounded by one DFlex block")
             if tree.always_verify_original and tree.node_capacity(width) < min(

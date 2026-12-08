@@ -79,7 +79,7 @@ def rejection_log_odds(logits, blind):
     return torch.logsumexp(alternatives, dim=1) - match
 
 
-def rank_events(
+def rank_event_tensor(
     logits,
     blind,
     cut_count,
@@ -104,7 +104,7 @@ def rank_events(
         scores = torch.cat((scores, survival[-1:]))
     order = torch.argsort(scores, descending=True, stable=True)[:cut_count]
     if correction_count == 0:
-        return order[:, None].tolist()
+        return order[:, None]
     positions = order.clamp_max(len(blind) - 1)
     candidates = logits[positions]
     if correction_count > candidates.size(1) - int(skip_original):
@@ -117,7 +117,11 @@ def rank_events(
         best = candidates.argmax(1, keepdim=True)
         ranked.append(best.masked_fill(candidates.gather(1, best).isneginf(), -1))
         candidates.scatter_(1, best, -torch.inf)
-    return torch.cat((order[:, None], *ranked), dim=1).tolist()
+    return torch.cat((order[:, None], *ranked), dim=1)
+
+
+def rank_events(*args, **kwargs):
+    return rank_event_tensor(*args, **kwargs).tolist()
 
 
 @dataclass

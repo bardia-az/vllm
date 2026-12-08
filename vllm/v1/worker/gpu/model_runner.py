@@ -1960,7 +1960,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 else:
                     # Eager (NONE): call the raw model directly.
+                    profile_ssd = (
+                        not dummy_run and self.speculative_config
+                        and self.speculative_config.dflex_tree
+                        and self.speculative_config.dflex_tree.mode == "ssd"
+                        and self.speculative_config.dflex_tree.profile_ssd_rounds
+                    )
+                    if profile_ssd:
+                        self.speculator.profile_mark("target_start")
                     model_output = self.model(**model_inputs)
+                    if profile_ssd:
+                        self.speculator.profile_mark("target_end")
 
         self.kv_connector.finish_forward()
 
@@ -2064,7 +2074,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states, input_batch, grammar_output
         )
         if self.speculative_config and self.speculative_config.dflex_tree:
-            self.speculator.compact_features(draft_hidden_states, aux_hidden_states)
+            if self.speculative_config.dflex_tree.mode == "ssd":
+                self.speculator.observe_ssd_verification(
+                    input_batch, sampler_output.sampled_token_ids, num_sampled
+                )
+            else:
+                self.speculator.compact_features(draft_hidden_states, aux_hidden_states)
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
