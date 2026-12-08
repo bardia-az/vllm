@@ -1520,6 +1520,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        tree_profile = getattr(self.speculator, "tree_profile", None)
+        if tree_profile:
+            tree_profile.mark("forward_to_sampling")
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:
@@ -1537,7 +1540,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
+            if tree_profile:
+                tree_profile.mark("hidden_rows_for_logits")
             logits = self.model.compute_logits(sample_hidden_states)
+            if tree_profile:
+                tree_profile.mark("logits_projection")
 
         if self.speculative_config and self.speculative_config.dflex_tree:
             self.speculator.select_target_path(input_batch, logits)
@@ -1551,6 +1558,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 grammar_output.structured_output_request_ids,
                 grammar_output.grammar_bitmask,
             )
+            if tree_profile:
+                tree_profile.mark("grammar_mask")
 
         sampler_output: SamplerOutput | None
         if input_batch.num_reqs == 0:
@@ -1570,6 +1579,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
             )
+            if tree_profile:
+                tree_profile.mark("rejection_sampling")
 
         if shard_metadata is not None:
             # Gather the sharded sampler outputs from the TP ranks into a single
@@ -1969,6 +1980,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     if profile_ssd:
                         self.speculator.profile_mark("target_start")
                     model_output = self.model(**model_inputs)
+                    if not dummy_run and (profile := getattr(self.speculator, "tree_profile", None)):
+                        profile.start()
                     if profile_ssd:
                         self.speculator.profile_mark("target_end")
 

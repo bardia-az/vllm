@@ -395,6 +395,8 @@ class DFlexTreeConfig:
     """Exclude the original token when selecting corrections."""
     log_rounds: bool = False
     """Log per-request tree sizes, acceptance and stage timings for validation."""
+    profile_tree_rounds: bool = False
+    """Log accepted-row movement and synchronized post-forward timings in tree mode."""
     profile_ssd_rounds: bool = False
     """Emit structured SSD outcomes and NPU stream-event intervals for diagnostics."""
     scoring_method: Literal["ar-prefix", "diffusion-prefix"] = "ar-prefix"
