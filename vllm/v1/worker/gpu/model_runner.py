@@ -1562,6 +1562,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 tree_profile.mark("grammar_mask")
 
         sampler_output: SamplerOutput | None
+        if self.speculative_config and self.speculative_config.dflex_tree:
+            tree_config = self.speculative_config.dflex_tree
+            if tree_config.mode == "ssd" and tree_config.profile_ssd_rounds:
+                self.speculator.profile_mark("sample_start")
         if input_batch.num_reqs == 0:
             # This rank owns no requests this step. It contributes an
             # all-padding block to the gather below.

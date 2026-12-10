@@ -5,6 +5,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from threading import local
 from typing import Any
 
 import torch
@@ -194,19 +195,36 @@ class ForwardContext:
 
 
 _forward_context: ForwardContext | None = None
+_private_context = local()
+
+
+@contextmanager
+def isolated_forward_context():
+    """Give an independent submission thread its own stack of forward contexts."""
+    had_context = hasattr(_private_context, "current")
+    previous = getattr(_private_context, "current", None)
+    _private_context.current = None
+    try:
+        yield
+    finally:
+        if had_context:
+            _private_context.current = previous
+        else:
+            del _private_context.current
 
 
 def get_forward_context() -> ForwardContext:
     """Get the current forward context."""
-    assert _forward_context is not None, (
+    context = getattr(_private_context, "current", _forward_context)
+    assert context is not None, (
         "Forward context is not set. "
         "Please use `set_forward_context` to set the forward context."
     )
-    return _forward_context
+    return context
 
 
 def is_forward_context_available() -> bool:
-    return _forward_context is not None
+    return getattr(_private_context, "current", _forward_context) is not None
 
 
 def in_piecewise_cudagraph() -> bool:
@@ -257,6 +275,14 @@ def override_forward_context(forward_context: ForwardContext | None):
     forward pass.
     """
     global _forward_context
+    if hasattr(_private_context, "current"):
+        previous = _private_context.current
+        _private_context.current = forward_context
+        try:
+            yield
+        finally:
+            _private_context.current = previous
+        return
     prev_context = _forward_context
     _forward_context = forward_context
     try:
