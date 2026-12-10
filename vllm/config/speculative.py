@@ -399,6 +399,8 @@ class DFlexTreeConfig:
     """Log accepted-row movement and synchronized post-forward timings in tree mode."""
     profile_ssd_rounds: bool = False
     """Emit structured SSD outcomes and NPU stream-event intervals for diagnostics."""
+    pack_ssd_refill: bool = True
+    """Pack cached-AR refill branches into one attention segment per request."""
     scoring_method: Literal["ar-prefix", "diffusion-prefix"] = "ar-prefix"
     """Score cuts from a causal pass over the blind tokens or the blind pass itself."""
     redraft_method: Literal["ar-correction", "suffix"] = "ar-correction"
