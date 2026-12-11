@@ -379,6 +379,8 @@ class DFlexTreeConfig:
     """Verify a packed tree now, or cache successors while verifying one chain."""
     successor_length: int | None = Field(default=None, gt=0)
     """Maximum SSD proposal tokens after the guessed target token (default: block size)."""
+    draft_device_index: int | None = Field(default=None, ge=0)
+    """Process-visible index of a dedicated Ascend NPU for DFlex SSD."""
     num_rejection_points: int = Field(default=2, gt=0)
     """Maximum number of ranked boundary events, including an eligible full block."""
     num_correction_candidates: int = Field(default=2, gt=0)
@@ -1874,6 +1876,8 @@ class SpeculativeConfig:
                     raise ValueError("SSD successor_length exceeds the trained block width")
             elif tree.successor_length is not None:
                 raise ValueError("successor_length requires DFlex SSD")
+            elif tree.draft_device_index is not None:
+                raise ValueError("draft_device_index requires DFlex SSD")
             if tree.redraft_method == "suffix" and (tree.max_verify_depth or 0) > width:
                 raise ValueError("suffix redrafting is bounded by one DFlex block")
             if tree.always_verify_original and tree.node_capacity(width) < min(

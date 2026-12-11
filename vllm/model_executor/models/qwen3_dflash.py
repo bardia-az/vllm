@@ -175,6 +175,7 @@ class DFlashQwen3Attention(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         attn_type: str = AttentionType.DECODER,
+        rope_cache_device: torch.device | None = None,
     ) -> None:
         super().__init__()
         self.layer_name = prefix
@@ -216,6 +217,7 @@ class DFlashQwen3Attention(nn.Module):
             max_position=max_position,
             is_neox_style=is_neox_style,
             rope_parameters=rope_parameters,
+            cache_device=rope_cache_device,
         )
 
         self.attention_sink_bias = (
@@ -304,6 +306,8 @@ class DFlashQwen3DecoderLayer(nn.Module):
         # distilled the other way has to say so here.
         is_neox_style = getattr(config, "is_neox_style", True)
 
+        tree = getattr(vllm_config.speculative_config, "dflex_tree", None)
+        draft_device_index = tree.draft_device_index if tree is not None else None
         self.self_attn = DFlashQwen3Attention(
             hidden_size=self.hidden_size,
             num_heads=config.num_attention_heads,
@@ -321,6 +325,11 @@ class DFlashQwen3DecoderLayer(nn.Module):
             rope_parameters=config.rope_parameters,
             prefix=f"{prefix}.self_attn",
             attn_type=attn_type,
+            rope_cache_device=(
+                torch.device("npu", draft_device_index)
+                if draft_device_index is not None
+                else None
+            ),
         )
         self.mlp = Qwen3MLP(
             hidden_size=self.hidden_size,

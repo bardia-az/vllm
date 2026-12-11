@@ -744,22 +744,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Capture warmup providers that depend on allocated KV-cache strides.
         with self.jit_warmup_registry.activate():
-            kv_caches_dict = init_kv_cache(
-                self.compilation_config.static_forward_context,
-                self.kv_cache_config,
-                self.device,
-                self.kernel_block_sizes,
-                self.vllm_config,
-                kv_cache_allocation_context=kv_cache_allocation_context,
-                block_tables=self.block_tables,
-            )
+            kv_caches_dict = self.allocate_kv_cache(kv_cache_allocation_context)
         self.kv_caches = [
-            cache for cache in kv_caches_dict.values() if cache.device == self.device
+            cache
+            for cache in kv_caches_dict.values()
+            if (cache[0] if isinstance(cache, (tuple, list)) else cache).device
+            == self.device
         ]
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+
+    def allocate_kv_cache(
+        self, allocation_context: AbstractContextManager | None
+    ) -> dict[str, Any]:
+        return init_kv_cache(
+            self.compilation_config.static_forward_context,
+            self.kv_cache_config,
+            self.device,
+            self.kernel_block_sizes,
+            self.vllm_config,
+            kv_cache_allocation_context=allocation_context,
+            block_tables=self.block_tables,
+        )
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
@@ -2093,7 +2101,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.speculative_config and self.speculative_config.dflex_tree:
             if self.speculative_config.dflex_tree.mode == "ssd":
                 self.speculator.observe_ssd_verification(
-                    input_batch, sampler_output.sampled_token_ids, num_sampled
+                    input_batch, sampler_output.sampled_token_ids, num_sampled, num_rejected
                 )
             else:
                 self.speculator.compact_features(draft_hidden_states, aux_hidden_states)
