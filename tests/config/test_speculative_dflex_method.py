@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -111,6 +112,51 @@ def test_dflash_scheduling_unchanged(tmp_path) -> None:
     assert not cfg.speculative_config.use_dflex()
     assert cfg.speculative_config.parallel_drafting
     assert cfg.num_lookahead_tokens == 16
+
+
+@pytest.mark.parametrize("anchor,expected", [(True, 15), (False, 16)])
+def test_single_request_draft_graph_preserves_target_width(anchor, expected):
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.attention.backend import AttentionCGSupport
+    from vllm.v1.worker.gpu.spec_decode.dflash import speculator
+
+    target = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[16], max_cudagraph_capture_size=16
+        )
+    )
+    draft = SimpleNamespace(
+        vllm_config=target,
+        sample_from_anchor=anchor,
+        max_num_reqs=1,
+        num_query_per_req=expected,
+        device="cpu",
+        attn_cg_support=SimpleNamespace(
+            min_cg_support=AttentionCGSupport.UNIFORM_BATCH
+        ),
+    )
+    with patch.object(speculator, "DFlashCudaGraphManager") as manager:
+        speculator.DFlashSpeculator.init_cudagraph_manager(
+            draft, CUDAGraphMode.FULL_DECODE_ONLY
+        )
+    config = manager.call_args.args[0].compilation_config
+    assert config.cudagraph_capture_sizes == [expected]
+    assert config.max_cudagraph_capture_size == expected
+    assert target.compilation_config.cudagraph_capture_sizes == [16]
+    assert target.compilation_config.max_cudagraph_capture_size == 16
+
+
+def test_ssd_process_can_select_another_visible_device(tmp_path):
+    from vllm.config.speculative import DFlexTreeConfig
+
+    spec = _vllm_config(tmp_path, "dflex").speculative_config
+    spec.dflex_tree = DFlexTreeConfig(
+        mode="ssd", draft_process=True, draft_device_index=1
+    )
+    spec._verify_args()
+    spec.dflex_tree.profile_ssd_rounds = True
+    with pytest.raises(ValueError, match="round profiling disabled"):
+        spec._verify_args()
 
 
 def test_tree_scheduler_and_drafter_use_separate_widths(tmp_path) -> None:

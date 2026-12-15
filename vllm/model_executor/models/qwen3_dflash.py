@@ -307,7 +307,13 @@ class DFlashQwen3DecoderLayer(nn.Module):
         is_neox_style = getattr(config, "is_neox_style", True)
 
         tree = getattr(vllm_config.speculative_config, "dflex_tree", None)
-        draft_device_index = tree.draft_device_index if tree is not None else None
+        # A separate process owns its own device mapping. Keep the parent's
+        # rotary cache local even when the child will run on another NPU.
+        draft_device_index = (
+            tree.draft_device_index
+            if tree is not None and not tree.draft_process
+            else None
+        )
         self.self_attn = DFlashQwen3Attention(
             hidden_size=self.hidden_size,
             num_heads=config.num_attention_heads,

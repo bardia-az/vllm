@@ -382,7 +382,9 @@ class DFlexTreeConfig:
     draft_device_index: int | None = Field(default=None, ge=0)
     """Process-visible index of a dedicated Ascend NPU for DFlex SSD."""
     draft_process: bool = False
-    """Run the SSD drafter in a separate process on the target's Ascend NPU."""
+    """Run the SSD drafter in a child process on the target NPU by default.
+    Set draft_device_index to place the child on another visible Ascend NPU.
+    """
     draft_cpu_cores: list[int] | None = None
     """Optional CPU affinity for the SSD draft process (inherits affinity by default)."""
     num_rejection_points: int = Field(default=2, gt=0)
@@ -1869,12 +1871,9 @@ class SpeculativeConfig:
                 )
             if (tree.max_verify_depth or width) > 2 * width:
                 raise ValueError("max_verify_depth exceeds two DFlex blocks")
-            if tree.draft_process and (
-                tree.mode != "ssd" or tree.draft_device_index is not None
-                or tree.profile_ssd_rounds
-            ):
+            if tree.draft_process and (tree.mode != "ssd" or tree.profile_ssd_rounds):
                 raise ValueError(
-                    "draft_process requires same-card SSD with round profiling disabled"
+                    "draft_process requires SSD with round profiling disabled"
                 )
             if tree.draft_cpu_cores is not None and (
                 not tree.draft_process or not tree.draft_cpu_cores

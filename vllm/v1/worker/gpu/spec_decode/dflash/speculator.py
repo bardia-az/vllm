@@ -160,8 +160,23 @@ class DFlashSpeculator(DraftModelSpeculator):
         else:
             cudagraph_mode = CUDAGraphMode.NONE
 
+        config = self.vllm_config
+        target_width = self.num_query_per_req + 1
+        if (
+            self.sample_from_anchor
+            and cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and self.max_num_reqs == 1
+            and target_width in (config.compilation_config.cudagraph_capture_sizes or ())
+        ):
+            # The verifier consumes the anchor plus N proposals. DFlex already
+            # includes the anchor in its N queries. Rounding N+1 to the next
+            # draft batch would exceed the single-request limit and skip capture.
+            config = copy.copy(config)
+            config.compilation_config = copy.copy(config.compilation_config)
+            config.compilation_config.cudagraph_capture_sizes = [self.num_query_per_req]
+            config.compilation_config.max_cudagraph_capture_size = self.num_query_per_req
         self.query_cudagraph_manager = DFlashCudaGraphManager(
-            self.vllm_config,
+            config,
             self.device,
             cudagraph_mode,
             decode_query_len=self.num_query_per_req,
