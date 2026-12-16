@@ -2095,38 +2095,46 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for states in aux_hidden_states
             ]
 
+        ssd_step = None
+        tree = self.speculative_config and self.speculative_config.dflex_tree
+        early_step = (
+            tree
+            and tree.mode == "ssd"
+            and tree.draft_process
+            and tree.draft_device_index is not None
+            and input_batch.num_draft_tokens > 0
+            and not hasattr(self.model, "get_mtp_target_hidden_states")
+        )
+        # Only ordinary split decode has a known feature range before
+        # sampling. Adaptive verification can change widths on device.
+        reuse_ssd_output = (
+            early_step
+            and not input_batch.has_prefill
+            and self.adaptive_verification is None
+        )
+        if reuse_ssd_output:
+            staged_features = self.speculator.stage_ssd_features(
+                input_batch,
+                draft_hidden_states,
+                aux_hidden_states,
+                self.output_copy_stream,
+            )
+
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
-        ssd_step = None
-        reuse_ssd_output = False
-        if self.speculative_config and self.speculative_config.dflex_tree:
-            tree = self.speculative_config.dflex_tree
+        if tree and not reuse_ssd_output:
             if tree.mode == "ssd":
-                early_step = (
-                    tree.draft_process
-                    and tree.draft_device_index is not None
-                    and input_batch.num_draft_tokens > 0
-                    and not hasattr(self.model, "get_mtp_target_hidden_states")
+                self.speculator.observe_ssd_verification(
+                    input_batch,
+                    sampler_output.sampled_token_ids,
+                    num_sampled,
+                    num_rejected,
                 )
-                # For ordinary split decode, AsyncOutput copies the same IDs
-                # and counts. Adaptive verification can change widths on device.
-                reuse_ssd_output = (
-                    early_step
-                    and not input_batch.has_prefill
-                    and self.adaptive_verification is None
-                )
-                if not reuse_ssd_output:
-                    self.speculator.observe_ssd_verification(
-                        input_batch,
-                        sampler_output.sampled_token_ids,
-                        num_sampled,
-                        num_rejected,
+                if early_step:
+                    ssd_step = self.speculator.submit_step(
+                        input_batch, draft_hidden_states, aux_hidden_states
                     )
-                    if early_step:
-                        ssd_step = self.speculator.submit_step(
-                            input_batch, draft_hidden_states, aux_hidden_states
-                        )
             else:
                 self.speculator.compact_features(draft_hidden_states, aux_hidden_states)
 
@@ -2172,7 +2180,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if reuse_ssd_output:
             self.speculator.observe_ssd_output(input_batch, async_output)
             ssd_step = self.speculator.submit_step(
-                input_batch, draft_hidden_states, aux_hidden_states
+                input_batch, draft_hidden_states, aux_hidden_states, staged_features
             )
 
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
