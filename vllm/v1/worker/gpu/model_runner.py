@@ -2098,11 +2098,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        ssd_step = None
         if self.speculative_config and self.speculative_config.dflex_tree:
-            if self.speculative_config.dflex_tree.mode == "ssd":
+            tree = self.speculative_config.dflex_tree
+            if tree.mode == "ssd":
                 self.speculator.observe_ssd_verification(
                     input_batch, sampler_output.sampled_token_ids, num_sampled, num_rejected
                 )
+                # Let the separate draft device work during target bookkeeping.
+                # Models overriding draft features need the later proposal path.
+                if (
+                    tree.draft_process
+                    and tree.draft_device_index is not None
+                    and input_batch.num_draft_tokens
+                    and not hasattr(self.model, "get_mtp_target_hidden_states")
+                ):
+                    ssd_step = self.speculator.submit_step(
+                        input_batch, draft_hidden_states, aux_hidden_states
+                    )
             else:
                 self.speculator.compact_features(draft_hidden_states, aux_hidden_states)
 
@@ -2197,21 +2210,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.sampler.watermarking.gpu[input_batch.idx_mapping],
                 )
             with use_workspace_lane(self._draft_workspace_lane):
-                draft_tokens = self.speculator.propose(
-                    input_batch,
-                    attn_metadata,
-                    slot_mappings_by_layer,
-                    spec_hidden_states,
-                    aux_hidden_states,
-                    num_sampled,
-                    num_rejected,
-                    self.req_states.last_sampled_tokens,
-                    self.req_states.next_prefill_tokens,
-                    self.sampler.sampling_states.temperature.gpu,
-                    self.sampler.sampling_states.seeds.gpu,
-                    dp_sync=dp_sync,
-                    mm_inputs=mm_inputs,
-                )
+                if ssd_step is not None:
+                    draft_tokens = self.speculator.finish_step(ssd_step)
+                else:
+                    draft_tokens = self.speculator.propose(
+                        input_batch,
+                        attn_metadata,
+                        slot_mappings_by_layer,
+                        spec_hidden_states,
+                        aux_hidden_states,
+                        num_sampled,
+                        num_rejected,
+                        self.req_states.last_sampled_tokens,
+                        self.req_states.next_prefill_tokens,
+                        self.sampler.sampling_states.temperature.gpu,
+                        self.sampler.sampling_states.seeds.gpu,
+                        dp_sync=dp_sync,
+                        mm_inputs=mm_inputs,
+                    )
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
