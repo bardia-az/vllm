@@ -2099,23 +2099,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states, input_batch, grammar_output
         )
         ssd_step = None
+        reuse_ssd_output = False
         if self.speculative_config and self.speculative_config.dflex_tree:
             tree = self.speculative_config.dflex_tree
             if tree.mode == "ssd":
-                self.speculator.observe_ssd_verification(
-                    input_batch, sampler_output.sampled_token_ids, num_sampled, num_rejected
-                )
-                # Let the separate draft device work during target bookkeeping.
-                # Models overriding draft features need the later proposal path.
-                if (
+                early_step = (
                     tree.draft_process
                     and tree.draft_device_index is not None
-                    and input_batch.num_draft_tokens
+                    and input_batch.num_draft_tokens > 0
                     and not hasattr(self.model, "get_mtp_target_hidden_states")
-                ):
-                    ssd_step = self.speculator.submit_step(
-                        input_batch, draft_hidden_states, aux_hidden_states
+                )
+                # For ordinary split decode, AsyncOutput copies the same IDs
+                # and counts. Adaptive verification can change widths on device.
+                reuse_ssd_output = (
+                    early_step
+                    and not input_batch.has_prefill
+                    and self.adaptive_verification is None
+                )
+                if not reuse_ssd_output:
+                    self.speculator.observe_ssd_verification(
+                        input_batch,
+                        sampler_output.sampled_token_ids,
+                        num_sampled,
+                        num_rejected,
                     )
+                    if early_step:
+                        ssd_step = self.speculator.submit_step(
+                            input_batch, draft_hidden_states, aux_hidden_states
+                        )
             else:
                 self.speculator.compact_features(draft_hidden_states, aux_hidden_states)
 
@@ -2158,6 +2169,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             check_ep_fault=self.check_ep_fault,
             routed_experts=routed_experts,
         )
+        if reuse_ssd_output:
+            self.speculator.observe_ssd_output(input_batch, async_output)
+            ssd_step = self.speculator.submit_step(
+                input_batch, draft_hidden_states, aux_hidden_states
+            )
 
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
         # The encoder runner exists only on the first PP rank, so later ranks
