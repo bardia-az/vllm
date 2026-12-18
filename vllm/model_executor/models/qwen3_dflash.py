@@ -478,6 +478,40 @@ class DFlashQwen3Model(nn.Module):
             self.config.hidden_size,
             eps=self.config.rms_norm_eps,
         )
+        self.dflex_prefix_mode = drafter_config.get("dflex_prefix_mode", "native")
+        if self.dflex_prefix_mode != "native":
+            tree = vllm_config.speculative_config.dflex_tree
+            if (
+                tree is None
+                or tree.mode != "ssd"
+                or tree.scoring_method != "ar-prefix"
+                or tree.redraft_method != "ar-correction"
+                or not self.use_fusion
+                or not all(layer.self_attn.causal for layer in self.layers)
+            ):
+                raise ValueError(
+                    "DFlex AR fusion requires causal SSD with ar-prefix scoring "
+                    "and ar-correction redrafting"
+                )
+            width = len(self.layers) * self.config.hidden_size
+            if self.dflex_prefix_mode == "ar_fusion_shared":
+                if width != _get_dflash_fc_input_size(vllm_config):
+                    raise ValueError("Shared DFlex AR fusion input width mismatch")
+            elif self.dflex_prefix_mode == "ar_fusion":
+                self.ar_prefix_fc = ReplicatedLinear(
+                    input_size=width,
+                    output_size=self.config.hidden_size,
+                    bias=False,
+                    params_dtype=vllm_config.model_config.dtype,
+                    quant_config=self.quant_config,
+                    prefix=maybe_prefix(prefix, "ar_prefix_fc"),
+                    return_bias=False,
+                )
+                self.ar_prefix_norm = RMSNorm(
+                    self.config.hidden_size, eps=self.config.rms_norm_eps
+                )
+            else:
+                raise ValueError(f"Unknown DFlex prefix mode: {self.dflex_prefix_mode}")
         self.norm = RMSNorm(
             self.config.hidden_size,
             eps=self.config.rms_norm_eps,
@@ -671,6 +705,15 @@ class DFlashQwen3Model(nn.Module):
             self._hidden_norm_weight,
             self._rms_norm_eps,
         )
+        return self._project_normalized_kv(normed_context_states)
+
+    def _project_normalized_kv(
+        self, normed_context_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        num_ctx = normed_context_states.shape[0]
+        num_layers = self._num_attn_layers
+        num_kv_heads = self._num_kv_heads
+        head_dim = self._head_dim
         all_kv_flat = F.linear(
             normed_context_states, self._fused_kv_weight, self._fused_kv_bias
         )
@@ -843,8 +886,14 @@ class DFlashQwen3Model(nn.Module):
         if input_embeds is None:
             input_embeds = self.embed_input_ids(input_ids)
 
-        hidden_states = input_embeds
+        return self._decode(input_embeds, positions)
 
+    def _decode(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        taps: list[torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         residual = None
         for layer in self.layers:
             hidden_states, residual = layer(
@@ -852,8 +901,40 @@ class DFlashQwen3Model(nn.Module):
                 hidden_states=hidden_states,
                 residual=residual,
             )
+            if taps is not None:
+                # Fused residual RMSNorm can mutate residual on the next layer.
+                taps.append(hidden_states + residual)
         hidden_states, _ = self.norm(hidden_states, residual)
         return hidden_states
+
+    def forward_ar(
+        self, input_ids: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Score one causal chain and fuse its completed decoder outputs."""
+        taps: list[torch.Tensor] = []
+        hidden = self._decode(self.embed_input_ids(input_ids), positions, taps)
+        features = torch.cat(taps, dim=-1)
+        if self.dflex_prefix_mode == "ar_fusion_shared":
+            return hidden, self.hidden_norm(self.fc(features))
+        return hidden, self.ar_prefix_norm(self.ar_prefix_fc(features))
+
+    def project_ar_prefix(
+        self, features: torch.Tensor, positions: torch.Tensor
+    ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+        """Build private per-layer K/V without reading or modifying paged K/V."""
+        keys, values = self._project_normalized_kv(features)
+        normed = torch.stack(
+            [layer.self_attn.k_norm(keys[i]) for i, layer in enumerate(self.layers)]
+        )
+        # Treat the keys as queries to rotate all layers in one call.
+        rotated, _ = self.layers[0].self_attn.rotary_emb(
+            positions.repeat(len(self.layers)), normed.view(-1, self._kv_size), None
+        )
+        keys = rotated.view_as(normed)
+        return {
+            layer.self_attn.attn.layer_name: (keys[i], values[i])
+            for i, layer in enumerate(self.layers)
+        }
 
     def _preprocess(
         self, weights: Iterable[tuple[str, torch.Tensor]]
@@ -1030,6 +1111,25 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
                 includes_embed_tokens = True
             model_weights[name] = loaded_weight
             process_eagle_weight(self, name)
+
+        prefix_keys = {
+            name for name in model_weights if name.startswith("model.ar_prefix_")
+        }
+        mode = getattr(self.model, "dflex_prefix_mode", "native")
+        expected = (
+            {"model.ar_prefix_fc.weight", "model.ar_prefix_norm.weight"}
+            if mode == "ar_fusion"
+            else set()
+        )
+        if prefix_keys != expected:
+            raise ValueError(
+                f"DFlex prefix weight mismatch: expected {expected}, got {prefix_keys}"
+            )
+        if mode != "native" and not {
+            "model.fc.weight",
+            "model.hidden_norm.weight",
+        }.issubset(model_weights):
+            raise ValueError("Missing DFlex context fusion weights")
 
         # Route the separately-trained mask embedding (if shipped) through the
         # standard weight loader alongside the rest of the draft weights.
