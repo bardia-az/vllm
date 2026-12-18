@@ -372,11 +372,71 @@ def _validate_qwen3_omni_dspark(
 
 
 @config
+class DFlexTreeConfig:
+    """Revealed-prefix serving for causal DFlex checkpoints."""
+
+    mode: Literal["tree", "ssd"] = "tree"
+    """Verify a packed tree now, or cache successors while verifying one chain."""
+    successor_length: int | None = Field(default=None, gt=0)
+    """Maximum SSD proposal tokens after the guessed target token (default: block size)."""
+    draft_device_index: int | None = Field(default=None, ge=0)
+    """Process-visible index of a dedicated Ascend NPU for DFlex SSD."""
+    draft_process: bool = False
+    """Run the SSD drafter in a child process on the target NPU by default.
+    Set draft_device_index to place the child on another visible Ascend NPU.
+    """
+    draft_cpu_cores: list[int] | None = None
+    """Optional CPU affinity for the SSD draft process (inherits affinity by default)."""
+    num_rejection_points: int = Field(default=2, gt=0)
+    """Maximum number of ranked boundary events, including an eligible full block."""
+    num_correction_candidates: int = Field(default=2, gt=0)
+    """Number of AR tokens tried at each selected rejection point."""
+    max_verify_depth: int | None = Field(default=None, gt=0)
+    """Maximum proposed tokens on one path, excluding the anchor and target bonus."""
+    max_verify_nodes: int | None = Field(default=None, gt=0)
+    """Maximum distinct target proposal rows, excluding the anchor."""
+    always_verify_original: bool = False
+    """Reserve the blind path before allocating nodes to repairs."""
+    rank_full_block: bool = True
+    """Allow survival through the entire blind block to win a boundary slot."""
+    skip_original_correction: bool = False
+    """Exclude the original token when selecting corrections."""
+    log_rounds: bool = False
+    """Log per-request tree sizes, acceptance and stage timings for validation."""
+    profile_tree_rounds: bool = False
+    """Log accepted-row movement and synchronized post-forward timings in tree mode."""
+    profile_ssd_rounds: bool = False
+    """Emit structured SSD outcomes and NPU stream-event intervals for diagnostics."""
+    pack_ssd_refill: bool = True
+    """Pack cached-AR refill branches into one attention segment per request."""
+    scoring_method: Literal["ar-prefix", "diffusion-prefix"] = "ar-prefix"
+    """Score cuts from a causal pass over the blind tokens or the blind pass itself."""
+    redraft_method: Literal["ar-correction", "suffix"] = "ar-correction"
+    """Insert AR correction candidates, or refill the masked suffix of one block."""
+
+    def node_capacity(self, block_size: int) -> int:
+        if self.mode == "ssd":
+            return block_size
+        depth = self.max_verify_depth or block_size
+        branches = self.num_correction_candidates
+        if self.redraft_method == "suffix":
+            branches = 1
+        bound = min(block_size, self.num_rejection_points) * branches * depth
+        if self.rank_full_block and self.num_rejection_points > block_size:
+            bound += depth
+        if self.always_verify_original:
+            bound += min(block_size, depth)
+        return min(bound, self.max_verify_nodes or bound)
+
+
+@config
 class SpeculativeConfig:
     """Configuration for speculative decoding."""
 
     enforce_eager: bool | None = None
     """Override the default enforce_eager from model_config"""
+    dflex_tree: DFlexTreeConfig | None = None
+    """Enable packed revealed-prefix branches for the Ascend V2 eager runner."""
     # General speculative decoding control
     num_speculative_tokens: int = Field(default=None, gt=0)  # type: ignore[assignment]
     """The number of speculative tokens, if provided. It will default to the
@@ -619,6 +679,8 @@ class SpeculativeConfig:
             "dspark",
         )
         factors.append(uses_aux_hidden_states)
+        if self.dflex_tree is not None:
+            factors.append(repr(self.dflex_tree))
 
         if self.draft_model_config is not None:
             factors.append(self.draft_model_config.compute_hash())
@@ -1793,6 +1855,55 @@ class SpeculativeConfig:
                 "Expected num_speculative_tokens to be greater "
                 f"than zero ({self.num_speculative_tokens})."
             )
+
+        if self.dflex_tree is not None:
+            tree = self.dflex_tree
+            width = self.num_speculative_tokens
+            if self.method != "dflex" or self.draft_sample_method != "greedy":
+                raise ValueError("dflex_tree requires method=dflex and greedy drafting")
+            if (
+                self.rejection_sample_method != "standard"
+                or self.enable_adaptive_verification
+                or self.num_speculative_tokens_per_batch_size
+            ):
+                raise ValueError(
+                    "dflex_tree requires standard, fixed-budget verification"
+                )
+            if (tree.max_verify_depth or width) > 2 * width:
+                raise ValueError("max_verify_depth exceeds two DFlex blocks")
+            if tree.draft_process and (tree.mode != "ssd" or tree.profile_ssd_rounds):
+                raise ValueError(
+                    "draft_process requires SSD with round profiling disabled"
+                )
+            if tree.draft_cpu_cores is not None and (
+                not tree.draft_process or not tree.draft_cpu_cores
+                or min(tree.draft_cpu_cores) < 0
+                or len(set(tree.draft_cpu_cores)) != len(tree.draft_cpu_cores)
+            ):
+                raise ValueError(
+                    "draft_cpu_cores requires draft_process and distinct nonnegative CPU IDs"
+                )
+            if tree.mode == "ssd":
+                if (
+                    tree.max_verify_depth is not None
+                    or tree.max_verify_nodes is not None
+                    or tree.always_verify_original
+                ):
+                    raise ValueError("DFlex SSD requires linear verification")
+                if (tree.successor_length or width) > width:
+                    raise ValueError("SSD successor_length exceeds the trained block width")
+            elif tree.successor_length is not None:
+                raise ValueError("successor_length requires DFlex SSD")
+            elif tree.draft_device_index is not None:
+                raise ValueError("draft_device_index requires DFlex SSD")
+            if tree.redraft_method == "suffix" and (tree.max_verify_depth or 0) > width:
+                raise ValueError("suffix redrafting is bounded by one DFlex block")
+            if tree.always_verify_original and tree.node_capacity(width) < min(
+                width, tree.max_verify_depth or width
+            ):
+                raise ValueError(
+                    "max_verify_nodes cannot hold the reserved original path"
+                )
 
         if self.rejection_sample_method == "synthetic":
             # Consolidate to per-position rates

@@ -744,22 +744,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Capture warmup providers that depend on allocated KV-cache strides.
         with self.jit_warmup_registry.activate():
-            kv_caches_dict = init_kv_cache(
-                self.compilation_config.static_forward_context,
-                self.kv_cache_config,
-                self.device,
-                self.kernel_block_sizes,
-                self.vllm_config,
-                kv_cache_allocation_context=kv_cache_allocation_context,
-                block_tables=self.block_tables,
-            )
+            kv_caches_dict = self.allocate_kv_cache(kv_cache_allocation_context)
         self.kv_caches = [
-            cache for cache in kv_caches_dict.values() if cache.device == self.device
+            cache
+            for cache in kv_caches_dict.values()
+            if (cache[0] if isinstance(cache, (tuple, list)) else cache).device
+            == self.device
         ]
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+
+    def allocate_kv_cache(
+        self, allocation_context: AbstractContextManager | None
+    ) -> dict[str, Any]:
+        return init_kv_cache(
+            self.compilation_config.static_forward_context,
+            self.kv_cache_config,
+            self.device,
+            self.kernel_block_sizes,
+            self.vllm_config,
+            kv_cache_allocation_context=allocation_context,
+            block_tables=self.block_tables,
+        )
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
@@ -1074,6 +1082,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _remove_request(self, req_id: str) -> bool:
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
+        if self.speculative_config and self.speculative_config.dflex_tree:
+            self.speculator.discard_request(req_id)
         self.model_state.remove_request(req_id)
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
@@ -1130,6 +1140,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             prompt_len = new_req_data.prompt_len
             sampling_params = new_req_data.sampling_params
+            if self.speculative_config and self.speculative_config.dflex_tree:
+                self.speculator.register_request(new_req_data)
             self.req_states.add_request(
                 req_id=req_id,
                 prompt_len=prompt_len,
@@ -1516,6 +1528,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        tree_profile = getattr(self.speculator, "tree_profile", None)
+        if tree_profile:
+            tree_profile.mark("forward_to_sampling")
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:
@@ -1533,7 +1548,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
+            if tree_profile:
+                tree_profile.mark("hidden_rows_for_logits")
             logits = self.model.compute_logits(sample_hidden_states)
+            if tree_profile:
+                tree_profile.mark("logits_projection")
+
+        if self.speculative_config and self.speculative_config.dflex_tree:
+            self.speculator.select_target_path(input_batch, logits)
 
         if grammar_output is not None:
             # Apply grammar bitmask to the logits in-place.
@@ -1544,8 +1566,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 grammar_output.structured_output_request_ids,
                 grammar_output.grammar_bitmask,
             )
+            if tree_profile:
+                tree_profile.mark("grammar_mask")
 
         sampler_output: SamplerOutput | None
+        if self.speculative_config and self.speculative_config.dflex_tree:
+            tree_config = self.speculative_config.dflex_tree
+            if tree_config.mode == "ssd" and tree_config.profile_ssd_rounds:
+                self.speculator.profile_mark("sample_start")
         if input_batch.num_reqs == 0:
             # This rank owns no requests this step. It contributes an
             # all-padding block to the gather below.
@@ -1563,6 +1591,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
             )
+            if tree_profile:
+                tree_profile.mark("rejection_sampling")
 
         if shard_metadata is not None:
             # Gather the sharded sampler outputs from the TP ranks into a single
@@ -1822,6 +1852,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
 
+        if (
+            not dummy_run
+            and self.speculative_config
+            and self.speculative_config.dflex_tree
+        ):
+            self.speculator.prepare_tree_verification(input_batch, attn_metadata)
+
         input_ids = input_batch.input_ids
         inputs_embeds = None
         ec_connector_output = None
@@ -1946,7 +1983,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 else:
                     # Eager (NONE): call the raw model directly.
+                    profile_ssd = (
+                        not dummy_run and self.speculative_config
+                        and self.speculative_config.dflex_tree
+                        and self.speculative_config.dflex_tree.mode == "ssd"
+                        and self.speculative_config.dflex_tree.profile_ssd_rounds
+                    )
+                    if profile_ssd:
+                        self.speculator.profile_mark("target_start")
                     model_output = self.model(**model_inputs)
+                    if not dummy_run and (profile := getattr(self.speculator, "tree_profile", None)):
+                        profile.start()
+                    if profile_ssd:
+                        self.speculator.profile_mark("target_end")
 
         self.kv_connector.finish_forward()
 
@@ -2046,9 +2095,48 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for states in aux_hidden_states
             ]
 
+        ssd_step = None
+        tree = self.speculative_config and self.speculative_config.dflex_tree
+        early_step = (
+            tree
+            and tree.mode == "ssd"
+            and tree.draft_process
+            and tree.draft_device_index is not None
+            and input_batch.num_draft_tokens > 0
+            and not hasattr(self.model, "get_mtp_target_hidden_states")
+        )
+        # Only ordinary split decode has a known feature range before
+        # sampling. Adaptive verification can change widths on device.
+        reuse_ssd_output = (
+            early_step
+            and not input_batch.has_prefill
+            and self.adaptive_verification is None
+        )
+        if reuse_ssd_output:
+            staged_features = self.speculator.stage_ssd_features(
+                input_batch,
+                draft_hidden_states,
+                aux_hidden_states,
+                self.output_copy_stream,
+            )
+
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        if tree and not reuse_ssd_output:
+            if tree.mode == "ssd":
+                self.speculator.observe_ssd_verification(
+                    input_batch,
+                    sampler_output.sampled_token_ids,
+                    num_sampled,
+                    num_rejected,
+                )
+                if early_step:
+                    ssd_step = self.speculator.submit_step(
+                        input_batch, draft_hidden_states, aux_hidden_states
+                    )
+            else:
+                self.speculator.compact_features(draft_hidden_states, aux_hidden_states)
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2089,6 +2177,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             check_ep_fault=self.check_ep_fault,
             routed_experts=routed_experts,
         )
+        if reuse_ssd_output:
+            self.speculator.observe_ssd_output(input_batch, async_output)
+            ssd_step = self.speculator.submit_step(
+                input_batch, draft_hidden_states, aux_hidden_states, staged_features
+            )
 
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
         # The encoder runner exists only on the first PP rank, so later ranks
@@ -2141,21 +2234,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.sampler.watermarking.gpu[input_batch.idx_mapping],
                 )
             with use_workspace_lane(self._draft_workspace_lane):
-                draft_tokens = self.speculator.propose(
-                    input_batch,
-                    attn_metadata,
-                    slot_mappings_by_layer,
-                    spec_hidden_states,
-                    aux_hidden_states,
-                    num_sampled,
-                    num_rejected,
-                    self.req_states.last_sampled_tokens,
-                    self.req_states.next_prefill_tokens,
-                    self.sampler.sampling_states.temperature.gpu,
-                    self.sampler.sampling_states.seeds.gpu,
-                    dp_sync=dp_sync,
-                    mm_inputs=mm_inputs,
-                )
+                if ssd_step is not None:
+                    draft_tokens = self.speculator.finish_step(ssd_step)
+                else:
+                    draft_tokens = self.speculator.propose(
+                        input_batch,
+                        attn_metadata,
+                        slot_mappings_by_layer,
+                        spec_hidden_states,
+                        aux_hidden_states,
+                        num_sampled,
+                        num_rejected,
+                        self.req_states.last_sampled_tokens,
+                        self.req_states.next_prefill_tokens,
+                        self.sampler.sampling_states.temperature.gpu,
+                        self.sampler.sampling_states.seeds.gpu,
+                        dp_sync=dp_sync,
+                        mm_inputs=mm_inputs,
+                    )
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
@@ -2182,6 +2278,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return async_output
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        if self.speculative_config and self.speculative_config.dflex_tree:
+            return self.speculator.scheduled_trees
         return self.draft_tokens_handler.get_draft_tokens()
 
     @torch.inference_mode()

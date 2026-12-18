@@ -36,6 +36,7 @@ def get_rope(
     rope_parameters: dict[str, Any] | None = None,
     dtype: torch.dtype | None = None,
     dual_chunk_attention_config: dict[str, Any] | None = None,
+    cache_device: torch.device | None = None,
 ) -> RotaryEmbedding:
     if dtype is None:
         dtype = torch.get_default_dtype()
@@ -78,6 +79,7 @@ def get_rope(
         rope_parameters_args,
         dual_chunk_attention_args,
         dtype,
+        cache_device,
     )
     if key in _ROPE_DICT:
         return _ROPE_DICT[key]
@@ -344,5 +346,7 @@ def get_rope(
             raise ValueError("Pangu mrope lacks necessary parameters.")
     else:
         raise ValueError(f"Unknown RoPE scaling type {scaling_type}")
+    if cache_device is not None:
+        rotary_emb = rotary_emb.to(cache_device)
     _ROPE_DICT[key] = rotary_emb
     return rotary_emb
