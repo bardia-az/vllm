@@ -138,9 +138,8 @@ def update_dflex(config_dict: dict, pre_trained_config: dict) -> None:
     output at block position ``i`` predicts the token at sequence position
     ``a + i + 1``, so the anchor's own output is the first draft token and a
     block of ``block_size`` positions drafts ``block_size`` tokens (DFlash
-    drafts ``block_size - 1`` from the same inputs). It reuses the DFlash
-    runtime and model loader unchanged; only the query layout differs (N
-    queries per step, every position sampled).
+    drafts ``block_size - 1`` from the same inputs). For SSD fusion checkpoints,
+    propagate the prefix projection choice to the DFlash runtime.
     """
     update_dflash(config_dict, pre_trained_config)
     if config_dict.get("sample_from_anchor") is False:
@@ -151,6 +150,24 @@ def update_dflex(config_dict: dict, pre_trained_config: dict) -> None:
         )
     pre_trained_config["dflash_config"]["sample_from_anchor"] = True
     pre_trained_config["dflash_config"]["block_size"] = config_dict.get("block_size")
+    if config_dict.get("dflex_ar_only", False):
+        raise ValueError("AR-only DFlex checkpoints require joint training before serving")
+    mode = config_dict.get("dflex_prefix_mode", "native")
+    if mode not in ("native", "ar_fusion", "ar_fusion_shared"):
+        raise ValueError(f"Unknown DFlex prefix mode: {mode}")
+    if mode != "native":
+        if config_dict.get("attention_mode") != "causal":
+            raise ValueError("DFlex AR fusion requires causal attention")
+        if pre_trained_config.get("is_causal") is False:
+            raise ValueError("Contradictory DFlex causal attention settings")
+        if (
+            mode == "ar_fusion_shared"
+            and len(config_dict["aux_hidden_state_layer_ids"])
+            != pre_trained_config.get("num_hidden_layers")
+        ):
+            raise ValueError("Shared DFlex AR fusion needs one tap per draft layer")
+        pre_trained_config["is_causal"] = True
+        pre_trained_config["dflash_config"]["dflex_prefix_mode"] = mode
 
 
 @register_speculator("dflash2")

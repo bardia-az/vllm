@@ -49,6 +49,33 @@ def test_dflex_updater_maps_dflash_runtime_fields() -> None:
     assert config["dflash_config"]["causal"] is True
 
 
+@pytest.mark.parametrize("mode", ["ar_fusion", "ar_fusion_shared"])
+def test_dflex_retains_fusion_mode_and_causality(mode: str) -> None:
+    outer = _make_dflex_config()
+    outer.update(dflex_prefix_mode=mode, attention_mode="causal")
+    outer["transformer_layer_config"]["num_hidden_layers"] = 2
+    config = SpeculatorsConfig.extract_transformers_pre_trained_config(outer)
+    assert config["dflash_config"]["dflex_prefix_mode"] == mode
+    assert config["is_causal"] is True
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"dflex_ar_only": True},
+        {"dflex_prefix_mode": "other"},
+        {"dflex_prefix_mode": "ar_fusion", "attention_mode": "hybrid"},
+        {"dflex_prefix_mode": "ar_fusion_shared", "attention_mode": "causal",
+         "transformer_layer_config": {"num_hidden_layers": 3}},
+    ],
+)
+def test_dflex_rejects_incompatible_checkpoint(fields: dict) -> None:
+    with pytest.raises(ValueError):
+        SpeculatorsConfig.extract_transformers_pre_trained_config(
+            _make_dflex_config() | fields
+        )
+
+
 def test_dflex_updater_rejects_bonus_anchor_checkpoint() -> None:
     with pytest.raises(ValueError, match="sample_from_anchor=True"):
         SpeculatorsConfig.extract_transformers_pre_trained_config(
