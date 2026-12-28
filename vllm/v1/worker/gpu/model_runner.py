@@ -2099,14 +2099,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         tree = self.speculative_config and self.speculative_config.dflex_tree
         early_step = (
             tree
-            and tree.mode == "ssd"
+            and (
+                tree.mode == "ssd"
+                or (tree.mode == "repair" and tree.repair.overlap_features)
+            )
             and tree.draft_process
             and tree.draft_device_index is not None
             and input_batch.num_draft_tokens > 0
             and not hasattr(self.model, "get_mtp_target_hidden_states")
         )
-        # Only ordinary split decode has a known feature range before
-        # sampling. Adaptive verification can change widths on device.
+        # A repair tree stages packed rows. Its verified path is selected
+        # after the output copy. Adaptive verification can change widths.
         reuse_ssd_output = (
             early_step
             and not input_batch.has_prefill
@@ -2124,7 +2127,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states, input_batch, grammar_output
         )
         if tree and not reuse_ssd_output:
-            if tree.mode == "ssd":
+            if tree.mode != "ssd":
+                self.speculator.compact_features(draft_hidden_states, aux_hidden_states)
+            if tree.mode in ("ssd", "repair"):
                 self.speculator.observe_ssd_verification(
                     input_batch,
                     sampler_output.sampled_token_ids,
@@ -2135,8 +2140,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     ssd_step = self.speculator.submit_step(
                         input_batch, draft_hidden_states, aux_hidden_states
                     )
-            else:
-                self.speculator.compact_features(draft_hidden_states, aux_hidden_states)
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).

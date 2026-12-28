@@ -1,0 +1,269 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Verify the repair policy independently of hardware and model weights."""
+
+import pytest
+
+from vllm.config.speculative import DFlexRepairConfig
+from vllm.v1.spec_decode.dflex_repair import (
+    Exit,
+    RequestHistory,
+    Scores,
+    allocate,
+    branch_tails,
+    chain,
+    committed_exit,
+    pack,
+    parallel_tree,
+    prune,
+    rank,
+    repair_fresh,
+    successors,
+    unpack_tree,
+)
+
+
+def test_history_queries_use_only_verified_tokens_and_keep_the_attachment():
+    history = RequestHistory([7, 8, 9, 4, 5, 6, 7], 3)
+    history.extend([8])
+    tree = chain(8, [9, 1, 2, 3], ())
+    assert history.graft(tree, 8, 4, 4, ()) is tree
+    assert history.graft(tree, 7, 4, 4, {4}) is tree
+    result = history.graft(tree, 7, 4, 4, {6})
+    assert result.tokens == [8, 9, 1, 4, 5]
+    assert result.parents == [-1, 0, 1, 1, 3]
+    assert history.tokens == [7, 8, 9, 4, 5, 6, 7, 8]
+    assert history.graft(tree, 7, 2, 4, ()).tokens == [8, 9, 4]
+
+
+def test_parallel_tree_shares_prefixes_and_packs_greedy_rows_first():
+    rows = [[0.6, 0.4, 1, 2], [0.8, 0.2, 3, 4], [0.9, 0.1, 5, 6]]
+    tree = parallel_tree(9, rows, 5, ())
+    assert tree.tokens == [9, 1, 3, 5, 2, 3]
+    assert tree.parents == [-1, 0, 1, 2, 0, 4]
+    assert tree.accept([2, 0, 0, 0, 3, 7], 6) == [0, 4, 5]
+    assert parallel_tree(9, rows, 1, {1}).tokens == [9, 2]
+    assert parallel_tree(9, rows, 3, {1, 2}).tokens == [9]
+    assert parallel_tree(9, rows, 0, ()).tokens == [9]
+
+
+def test_parallel_tree_protect_and_conflicting_modes():
+    rows = [[0.51, 0.49, 1, 2]] * 3
+    packed = parallel_tree(9, rows, 3, (), protect=3)
+    assert packed.tokens == [9, 1, 1, 1]
+    assert packed.parents == [-1, 0, 1, 2]
+    with pytest.raises(ValueError, match="spine_topk"):
+        DFlexRepairConfig(spine_topk=3).validate_budget(15, 31)
+    with pytest.raises(ValueError, match="fresh_topk"):
+        DFlexRepairConfig(fresh_topk=3, fresh_repairs=1).validate_budget(15, 31)
+
+
+def test_ar_repair_splits_again_under_one_global_budget():
+    policy = DFlexRepairConfig(tail_topk=2, tips=1)
+    spine = chain(9, [1, 2, 3], ())
+    fork = Exit(1, 4, 0.65)
+    tail = [[0.6, 0.4, 5, 6], [0.95, 0.05, 7, 8]]
+    tree = branch_tails(
+        policy, 6, spine, [1, 0.9, 0.15, 0.1], [(fork, tail)], {8}, [fork, Exit(0, 10, 0.05)]
+    )
+    assert tree.tokens == [9, 1, 4, 5, 7, 6, 7]
+    assert tree.parents == [-1, 0, 1, 2, 3, 2, 5]
+    assert tree.accept([1, 4, 6, 0, 0, 7, 0], 7) == [0, 1, 2, 5, 6]
+
+
+def test_ar_rescoring_can_promote_a_sibling_and_its_own_repair():
+    policy = DFlexRepairConfig(spine_topk=2, tail_topk=2, rescore_nodes=5)
+    policy.validate_budget(15, 31)
+    tree = unpack_tree([9, 1, 2, 3, 4, 5], [-1, 0, 1, 2, 0, 4], 5, 10)
+    scores = Scores([[], [], [], [], [(6, 0.8)], []], [1, 0.15, 0.4, 0.7, 0.85, 0.2])
+    survival, exits = rank(tree, scores, 1, (), limit=2)
+    assert exits[0].row == 4
+    result = branch_tails(policy, 3, tree, survival, [(exits[0], [[0.9, 0.1, 7, 8]])], (), [])
+    assert result.tokens == [9, 4, 6, 7]
+    assert result.parents == [-1, 0, 1, 2]
+    with pytest.raises(ValueError, match="rescore_nodes"):
+        DFlexRepairConfig(rescore_nodes=8).validate_budget(15, 31)
+
+
+def test_missing_edges_are_not_renormalized_and_leaves_compete():
+    tree = chain(1, [2, 3], ())
+    tree.append(0, 4)
+    scores = Scores(
+        [[(2, 0.6), (4, 0.3), (5, 0.1)], [(3, 0.8)], [(5, 0.9)], [(9, 1.0)]],
+        [1.0, 0.6, 0.8, 0.3],
+    )
+    _, exits = rank(tree, scores, 2, {9})
+    assert exits == [Exit(2, 5, 0.6 * 0.8 * 0.9), Exit(0, 5, 0.1)]
+    assert committed_exit(tree, [2, 3, 5]) == (2, 5)
+    assert committed_exit(tree, [5]) == (0, 5)
+    assert committed_exit(tree, [4, 5]) == (3, 5)
+    with pytest.raises(RuntimeError, match="before the bonus"):
+        committed_exit(tree, [2, 4, 5])
+
+
+@pytest.mark.parametrize(
+    "tokens,parents",
+    [([1, 2], [-1, 1]), ([1, 2, 2], [-1, 0, 0]), ([1, 9], [-1, 0]), ([1], [])],
+)
+def test_wire_data_cannot_reorder_or_duplicate_tree_rows(tokens, parents):
+    with pytest.raises(ValueError):
+        unpack_tree(tokens, parents, 2, 9)
+
+
+@pytest.mark.parametrize(
+    "allocation,expected",
+    [("uniform", [0, 1]), ("weighted", [0, 0]), ("joint", [1, 0])],
+)
+def test_shared_repair_budget(allocation, expected):
+    policy = DFlexRepairConfig(
+        allocation=allocation, repairs=2, branches=2, marginal=(1.0, 0.30)
+    )
+    futures = [Exit(0, 5, 0.8), Exit(0, 6, 0.2)]
+    forks = [[Exit(0, 7, 0.1), Exit(1, 8, 0.05)], [Exit(0, 9, 0.7)]]
+    assert [i for i, _ in allocate(policy, futures, forks)] == expected
+
+
+class Example:
+    width = 5
+
+    def score(self, trees, count, prior=None, prefixes=None):
+        (tree,) = trees
+        if prior is None:
+            assert tree.tokens == list("@GJK")
+            return [Scores([[], [("H", 0.3)], [], []], [1, 0.9, 0.4, 0.2])], pack(
+                trees, 10
+            )
+        assert tree.tokens == list("HABCDE")
+        assert prefixes == [[0, 1]]
+        scores = Scores(
+            [[], [], [("X", 0.35)], [], [], []], [1, 0.9, 0.9, 0.27, 0.4, 0.3]
+        )
+        return [scores], pack(trees, 6, len(prior.tokens), prefixes)
+
+    def refill(self, bank, paths, tokens, width):
+        if tokens == ["H"]:
+            assert paths == [[0, 1]] and width == 5
+            return [list("ABCDE")]
+        assert paths == [[0, 1, 10, 11, 12]] and tokens == ["X"] and width == 3
+        return [list("PQZ")]
+
+
+@pytest.mark.parametrize(
+    "late,expired,expected",
+    [
+        ("wait", [], "HABCDEXPQ"),
+        ("chain", [True], "HABCDE"),
+        ("chain", [False, True], "HABCDE"),
+        ("chain", [False, False], "HABCDEXPQ"),
+    ],
+)
+def test_two_passes_and_repaired_continuations(late, expired, expected):
+    policy = DFlexRepairConfig(
+        futures=1, repairs=1, branches=1, tail=3, ar_limit=32, allocation="joint",
+        protect=5, decay=0.8, late=late,
+    )
+    result = successors(
+        Example(), policy, chain("@", "GJK", ()), {"Z"}, iter(expired).__next__, 8
+    )
+    tree = result[1, "H"]
+    assert tree.tokens == list(expected)
+    if "X" in expected:
+        assert tree.accept(list("ABX---PQR"), 9) == [0, 1, 2, 6, 7, 8]
+
+
+def test_masks_exclude_siblings_other_futures_and_padding():
+    tree = unpack_tree([1, 2, 3], [-1, 0, 0], 2, 4)
+    packed = pack([tree, tree], 7, 3, [[0, 1], [0, 2]])
+    assert packed.visible[2] == [0, 1, 3, 5]
+    assert packed.visible[5] == [0, 2, 6, 8]
+    assert packed.visible[6] == [9]
+    assert packed.depths == [2, 3, 3, 2, 3, 3, 0]
+
+
+@pytest.mark.parametrize("topk", [1, 2])
+def test_fourth_pass_can_cover_another_exit_with_only_primary_history(topk):
+    class ExtraExit(Example):
+        def score(self, trees, count, prior=None, prefixes=None):
+            scores, bank = super().score(trees, count, prior, prefixes)
+            if prior is None:
+                assert count == 2
+                scores[0].top[2].append(("H", 0.2))
+            else:
+                scores[0].top[1].append(("Y", 0.1))
+            return scores, bank
+
+        def refill(self, bank, paths, tokens, width):
+            if not bank.previous:
+                return super().refill(bank, paths, tokens, width)
+            # The lower-ranked exit shares its token with the first
+            # future but has a different parent and no secondary rows.
+            assert paths == [[0, 1, 10, 11, 12], [0, 1, 2]]
+            assert tokens == ["X", "H"] and width == 3
+            if topk == 1:
+                return [[4, 5, 6], [7, 8, 9]]
+            return [[[0.9, 0.1, t, 12] for t in row] for row in ([4, 5, 6], [7, 8, 9])]
+
+    policy = DFlexRepairConfig(
+        futures=1, repairs=2, branches=2, tail=3, tail_topk=topk, tail_futures=1
+    )
+    policy.validate_budget(5, 9)
+    result = successors(ExtraExit(), policy, chain("@", "GJK", ()), {9}, lambda: False, 9)
+    assert set(result) == {(1, "H"), (2, "H")}
+    assert "X" in result[1, "H"].tokens and "Y" not in result[1, "H"].tokens
+    assert result[2, "H"].tokens[:3] == ["H", 7, 8]
+    assert 9 not in result[2, "H"].tokens
+    assert len(result[2, "H"].tokens) <= 10
+
+
+def test_extra_exits_require_refill_capacity():
+    with pytest.raises(ValueError, match="tail_futures"):
+        DFlexRepairConfig(tail_futures=6).validate_budget(15, 31)
+    with pytest.raises(ValueError, match="tail_futures"):
+        DFlexRepairConfig(tail_futures=1, tail=0).validate_budget(15, 31)
+
+
+@pytest.mark.parametrize("stops,expected", [((), 1), ({"Z"}, 0)])
+def test_linked_middle_passes_preserve_repairs(stops, expected):
+    class Linked(Example):
+        calls = 0
+
+        def refill_and_score(self, bank, prefixes, tokens):
+            self.calls += 1
+            drafts = self.refill(bank, prefixes, tokens, self.width)
+            spines = [chain(tokens[0], drafts[0], ())]
+            return drafts, *self.score(spines, 1, bank, prefixes)
+
+    policy = DFlexRepairConfig(futures=1, repairs=1, branches=1, tail=3)
+    args = (policy, chain("@", "GJK", ()), stops, lambda: False, 9)
+    linked = Linked()
+    got = successors(linked, *args)[1, "H"]
+    baseline = successors(Example(), *args)[1, "H"]
+    assert linked.calls == expected
+    assert (got.tokens, got.parents) == (baseline.tokens, baseline.parents)
+
+
+def test_fresh_uses_only_verified_history_and_keeps_the_repair_budget():
+    policy = DFlexRepairConfig(fresh_repairs=1, tail=2)
+    tree = repair_fresh(Example(), policy, chain("@", "GJK", ()), (), 6)
+    assert tree.tokens == list("@GJKHAB")
+    assert tree.path(6) == [0, 1, 4, 5, 6]
+    tree = repair_fresh(Example(), policy, chain("@", "GJK", ()), (), 2)
+    assert len(tree.tokens) == 3
+
+
+def test_tips_skip_duplicate_edges_and_preserve_completed_tails():
+    spine = chain(0, [1, 2], ())
+    fork = Exit(0, 3, 0.3)
+    alts = [fork, Exit(1, 4, 0.1), Exit(2, 5, 0.05)]
+    policy = DFlexRepairConfig(tips=2, tail=1)
+    tree = prune(policy, 5, spine, [1.0, 0.6, 0.2], [(fork, [6])], (), alts)
+    assert tree.tokens == [0, 1, 2, 3, 6, 4]
+    assert tree.parents == [-1, 0, 1, 0, 3, 1]
+
+
+def test_supplemental_repair_budget_is_bounded():
+    with pytest.raises(ValueError, match="graph_sampler"):
+        DFlexRepairConfig(graph_sampler=True, fused_inputs=True).validate_budget(15, 31)
+    with pytest.raises(ValueError, match="fresh repairs"):
+        DFlexRepairConfig(fresh_repairs=4).validate_budget(15, 31)
+    with pytest.raises(ValueError, match="tips"):
+        DFlexRepairConfig(tips=32).validate_budget(15, 31)
