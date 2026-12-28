@@ -393,16 +393,22 @@ class DFlexRepairConfig:
     """Branch on successor logits. Set rescore_nodes to rank these paths with AR."""
     rescore_nodes: int = Field(default=0, ge=0)
     """Candidate nodes per future scored by the second AR pass, excluding the root."""
+    device_frontier: bool = False
+    """Build pass-2 trees on device in expansion order on eligible Ascend graph replays."""
     tail_topk: int = Field(default=1, ge=1, le=32)
     """Rank multiple continuations after each AR repair using its refill probabilities."""
     tail_futures: int = Field(default=0, ge=0)
     """Use up to this many fourth-pass slots for additional primary exits."""
+    int8_draft_head: bool = False
+    """Use dynamic INT8 for the private full-vocabulary output projection on Ascend."""
     draft_vocab_limit: int | None = Field(default=None, ge=256)
     """Optional approximation with N private draft head rows. Target logits stay full."""
     draft_vocab_path: str | None = None
     """Ordered token IDs in a JSON array. Defaults to the first N rows."""
     early_score: bool = False
     """Start the next AR pass after publishing the proposal, before input preparation."""
+    overlap_lookup: bool = False
+    """Allow a fixed-width repair lookup to complete during next-step scheduling."""
     overlap_features: bool = False
     """Copy packed target features while sampling and select committed rows on the host."""
     graph_context: bool = False
@@ -447,6 +453,8 @@ class DFlexRepairConfig:
             raise ValueError("repair budget exceeds futures times branches")
         if self.fresh_topk > 1 and self.fresh_repairs:
             raise ValueError("fresh_topk and fresh_repairs are alternative fresh policies")
+        if self.int8_draft_head and self.draft_vocab_limit is not None:
+            raise ValueError("int8_draft_head requires the full draft vocabulary")
         if self.draft_vocab_path is not None and self.draft_vocab_limit is None:
             raise ValueError("draft_vocab_path requires draft_vocab_limit")
         if self.overlap_commit and not self.overlap_features:
@@ -455,6 +463,18 @@ class DFlexRepairConfig:
             raise ValueError("device_path requires overlap_commit")
         if self.graph_sampler and not (self.overlap_commit and self.fused_inputs):
             raise ValueError("graph_sampler requires overlap_commit and fused_inputs")
+        if self.overlap_lookup and not (
+            self.early_score and self.overlap_commit and self.fresh_topk > 1
+            and self.late == "wait" and not self.lookup_tokens
+        ):
+            raise ValueError(
+                "overlap_lookup requires early scoring, overlapped commit, branching fresh drafts, "
+                "late=wait and no history grafts"
+            )
+        if self.device_frontier and not (
+            self.fused_inputs and 0 < self.rescore_nodes <= min(30, capacity)
+        ):
+            raise ValueError("device_frontier needs fused inputs and 1 to 30 rescore nodes within the verify budget")
         if self.rescore_nodes:
             if self.spine_topk == 1 or self.fresh_repairs or self.tail_topk == 1 or self.late != "wait":
                 raise ValueError("rescore_nodes requires branching spines and tails, no fresh repairs, and late=wait")

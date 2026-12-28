@@ -391,20 +391,24 @@ def successors(engine, policy, current, stops, expired, capacity):
     if (
         combined is not None
         and policy.repairs
-        and not policy.rescore_nodes
-        and not stops
+        and (not policy.rescore_nodes or getattr(engine, "tree_handoff", False))
+        and (not stops or getattr(engine, "tree_handoff", False))
         and policy.late == "wait"
         and all(len(path) < policy.ar_limit for path in paths)
     ):
         # The next AR layout is already known. The backend can pass draft
         # tokens straight into the next forward without a host round trip.
-        scored = combined(primary, paths, anchors)
+        scored = combined(primary, paths, anchors, stops) if stops else combined(primary, paths, anchors)
     if scored is None:
         tokens = engine.refill(primary, paths, anchors, engine.width)
     else:
         tokens, scores, secondary = scored
     keys = [(f.row, f.token) for f in futures]
-    if policy.spine_topk > 1:
+    if scored is not None and policy.rescore_nodes:
+        # The device already chose the edges and causally scored their
+        # exact paths. Preserve its row order for the refill history.
+        spines = tokens
+    elif policy.spine_topk > 1:
         spines = [
             parallel_tree(f.token, row, policy.rescore_nodes or capacity, stops, policy.protect)
             for f, row in zip(futures, tokens, strict=True)

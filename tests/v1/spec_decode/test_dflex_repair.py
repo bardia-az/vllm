@@ -22,6 +22,28 @@ from vllm.v1.spec_decode.dflex_repair import (
 )
 
 
+def test_private_int8_head_requires_full_vocabulary():
+    DFlexRepairConfig(int8_draft_head=True).validate_budget(15, 31)
+    with pytest.raises(ValueError, match="int8_draft_head"):
+        DFlexRepairConfig(int8_draft_head=True, draft_vocab_limit=4096).validate_budget(15, 31)
+
+
+def test_deferred_lookup_requires_stable_proposals():
+    opts = dict(overlap_lookup=True, early_score=True, overlap_features=True, overlap_commit=True, fresh_topk=4)
+    DFlexRepairConfig(**opts).validate_budget(15, 31)
+    for override in (dict(lookup_tokens=1), dict(late="chain"), dict(early_score=False), dict(fresh_topk=1)):
+        with pytest.raises(ValueError, match="overlap_lookup"):
+            DFlexRepairConfig(**(opts | override)).validate_budget(15, 31)
+
+
+def test_device_frontier_requires_a_bounded_branching_layout():
+    options = dict(device_frontier=True, spine_topk=3, tail_topk=3, fused_inputs=True)
+    DFlexRepairConfig(**options, rescore_nodes=15).validate_budget(15, 31)
+    for nodes in (0, 31, 33):
+        with pytest.raises(ValueError, match="device_frontier"):
+            DFlexRepairConfig(**options, rescore_nodes=nodes).validate_budget(15, 31)
+
+
 def test_equal_reach_uses_row_then_token_even_on_a_full_frontier():
     tree = chain(8, [4, 2], ())
     scores = Scores(
