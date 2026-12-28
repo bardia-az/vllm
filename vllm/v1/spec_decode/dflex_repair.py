@@ -191,9 +191,15 @@ def rank(tree, scores, count, stops, *, limit=None):
             if not isfinite(mass) or not 0 <= mass <= 1:
                 raise ValueError("Invalid DFlex AR probability")
             if mass:
-                exits.append(Exit(i, token, mass))
-    exits.sort(key=lambda x: (-x.mass, x.row, x.token))
-    return survival, exits[:count]
+                # Only the best few missing edges from the entire tree
+                # can be selected. Keep a sorted frontier of that size.
+                if len(exits) == count and (not count or mass < -exits[-1][0]):
+                    continue
+                exits.append((-mass, i, token))
+                exits.sort()
+                if len(exits) > count:
+                    exits.pop()
+    return survival, [Exit(i, token, -neg) for neg, i, token in exits]
 
 
 def allocate(policy, futures, alternatives):

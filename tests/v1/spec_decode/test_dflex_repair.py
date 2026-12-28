@@ -22,6 +22,18 @@ from vllm.v1.spec_decode.dflex_repair import (
 )
 
 
+def test_equal_reach_uses_row_then_token_even_on_a_full_frontier():
+    tree = chain(8, [4, 2], ())
+    scores = Scores(
+        [[(4, .5), (9, .25), (6, .25)], [(2, .5), (1, .5)], [(3, 1.)]], [0., .5, .5]
+    )
+    alive, top = rank(tree, scores, 2, ())
+    assert alive == [1., .5, .25]
+    assert top == [Exit(0, 6, .25), Exit(0, 9, .25)]
+    assert rank(tree, scores, 2, {6})[1] == [Exit(0, 9, .25), Exit(1, 1, .25)]
+    assert rank(tree, scores, 0, ())[1] == []
+
+
 def test_history_queries_use_only_verified_tokens_and_keep_the_attachment():
     history = RequestHistory([7, 8, 9, 4, 5, 6, 7], 3)
     history.extend([8])
