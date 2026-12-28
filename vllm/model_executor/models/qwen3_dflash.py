@@ -483,15 +483,15 @@ class DFlashQwen3Model(nn.Module):
             tree = vllm_config.speculative_config.dflex_tree
             if (
                 tree is None
-                or tree.mode != "ssd"
+                or tree.mode not in ("ssd", "repair")
                 or tree.scoring_method != "ar-prefix"
                 or tree.redraft_method != "ar-correction"
                 or not self.use_fusion
                 or not all(layer.self_attn.causal for layer in self.layers)
             ):
                 raise ValueError(
-                    "DFlex AR fusion requires causal SSD with ar-prefix scoring "
-                    "and ar-correction redrafting"
+                    "DFlex AR fusion requires causal SSD or repair with "
+                    "ar-prefix scoring and ar-correction redrafting"
                 )
             width = len(self.layers) * self.config.hidden_size
             if self.dflex_prefix_mode == "ar_fusion_shared":

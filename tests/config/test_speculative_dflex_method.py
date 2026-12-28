@@ -187,6 +187,45 @@ def test_tree_scoring_and_redrafting_are_independent():
             assert tree.node_capacity(15) == capacity
 
 
+def test_repair_schedules_packed_rows_but_keeps_draft_width(tmp_path):
+    from vllm.config.speculative import DFlexTreeConfig
+
+    cfg = _vllm_config(tmp_path, "dflex")
+    spec = cfg.speculative_config
+    spec.dflex_tree = DFlexTreeConfig(
+        mode="repair", draft_process=True, draft_device_index=1, repair={}
+    )
+    spec._verify_args()
+    assert spec.dflex_tree.repair.futures == 3
+    assert spec.num_speculative_tokens == cfg.num_lookahead_tokens == 15
+    assert cfg.uniform_decode_query_len == 32
+    spec.dflex_tree.max_verify_nodes = 23
+    assert cfg.uniform_decode_query_len == 24
+
+
+@pytest.mark.parametrize(
+    "option,reason",
+    [
+        ({"draft_device_index": None}, "draft_device_index"),
+        ({"max_verify_nodes": 14}, "fresh DFlex block"),
+        ({"repair": {"repairs": 10}}, "repair budget"),
+        ({"repair": {"tail": 16}}, "block width"),
+        ({"repair": {"marginal": [0.25, 1]}}, "nonincreasing"),
+        ({"repair": None}, "repair policy"),
+        ({"scoring_method": "diffusion-prefix"}, "AR scoring"),
+        ({"mode": "ssd"}, "requires mode=repair"),
+    ],
+)
+def test_invalid_repair_options(tmp_path, option, reason):
+    from vllm.config.speculative import DFlexTreeConfig
+
+    spec = _vllm_config(tmp_path, "dflex").speculative_config
+    options = dict(mode="repair", draft_process=True, draft_device_index=1, repair={})
+    spec.dflex_tree = DFlexTreeConfig(**(options | option))
+    with pytest.raises(ValueError, match=reason):
+        spec._verify_args()
+
+
 @pytest.mark.parametrize("scoring", ["ar-prefix", "diffusion-prefix"])
 @pytest.mark.parametrize("redraft", ["ar-correction", "suffix"])
 def test_ssd_scheduler_reserves_only_the_linear_block(tmp_path, scoring, redraft):

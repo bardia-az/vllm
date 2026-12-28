@@ -372,11 +372,116 @@ def _validate_qwen3_omni_dspark(
 
 
 @config
+class DFlexRepairConfig:
+    """One round of speculative successors, each with a bounded repair tree."""
+
+    futures: int = Field(default=3, gt=0)
+    """Number of globally ranked exits from the current verification tree."""
+    branches: int = Field(default=3, gt=0)
+    """Maximum alternate exits per future."""
+    repairs: int = Field(default=6, ge=0)
+    """Shared repair budget. Zero prepares only linear successors."""
+    tail: int = Field(default=10, ge=0)
+    """Generated tokens after each replacement. Zero retains just the replacement."""
+    tips: int = Field(default=0, ge=0)
+    """Extra high-probability single-token exits when the tree has spare rows."""
+    fresh_repairs: int = Field(default=0, ge=0)
+    """Rescore and repair a fresh draft on a miss. Adds synchronous draft work."""
+    fresh_topk: int = Field(default=1, ge=1, le=32)
+    """Branch directly on the fresh parallel logits instead of rescoring misses."""
+    spine_topk: int = Field(default=1, ge=1, le=32)
+    """Branch on successor logits. Set rescore_nodes to rank these paths with AR."""
+    rescore_nodes: int = Field(default=0, ge=0)
+    """Candidate nodes per future scored by the second AR pass, excluding the root."""
+    tail_topk: int = Field(default=1, ge=1, le=32)
+    """Rank multiple continuations after each AR repair using its refill probabilities."""
+    tail_futures: int = Field(default=0, ge=0)
+    """Use up to this many fourth-pass slots for additional primary exits."""
+    draft_vocab_limit: int | None = Field(default=None, ge=256)
+    """Optional approximation with N private draft head rows. Target logits stay full."""
+    draft_vocab_path: str | None = None
+    """Ordered token IDs in a JSON array. Defaults to the first N rows."""
+    early_score: bool = False
+    """Start the next AR pass after publishing the proposal, before input preparation."""
+    overlap_features: bool = False
+    """Copy packed target features while sampling and select committed rows on the host."""
+    graph_context: bool = False
+    """Capture short committed feature updates in the dedicated draft worker."""
+    overlap_commit: bool = False
+    """Overlap the accepted KV move with rejection sampling during feature staging."""
+    fused_inputs: bool = False
+    """Stage exact-width single-request input IDs, lengths, slots and page table together."""
+    reuse_request_state: bool = False
+    """Keep the existing device parameter buffers on unchanged single-request decode steps."""
+    graph_sampler: bool = False
+    """Capture the unmodified rejection sampler on eligible full-width greedy requests."""
+    device_path: bool = False
+    """Find the greedy path from ancestor visibility on device before normal rejection sampling."""
+    page_replay: bool = False
+    """Mask the unused tail of the last KV page to reuse graph task parameters."""
+    lookup_tokens: int = Field(default=0, ge=0)
+    """Allow one copied continuation from this request's verified history."""
+    lookup_min: int = Field(default=4, ge=2, le=16)
+    """Minimum suffix match for a copied continuation."""
+    allocation: Literal["weighted", "joint", "uniform"] = "weighted"
+    """Rank by marginal utility, joint exit probability or round robin."""
+    marginal: tuple[float, ...] = (1.0, 0.30, 0.12)
+    """Nonincreasing weights for successive repairs. Further ranks halve."""
+    decay: float = Field(default=0.8, gt=0, le=1)
+    """Per-token discount for regenerated tails during pruning."""
+    protect: int = Field(default=0, ge=0)
+    """Minimum number of original successor tokens to keep when pruning."""
+    history: Literal["native", "projected"] = "native"
+    """Private KV used for the second AR pass. Refills always use fused KV."""
+    late: Literal["wait", "chain"] = "wait"
+    """Wait for all passes or skip unstarted repair passes at verification."""
+    ar_limit: int = Field(default=32, gt=0)
+    """Maximum private prefix length eligible for a second-pass exit."""
+
+    def validate_budget(self, width: int, capacity: int) -> None:
+        if capacity < width:
+            raise ValueError("max_verify_nodes must fit one fresh DFlex block")
+        if self.tail > width or self.protect > width:
+            raise ValueError("repair tail and protect cannot exceed the block width")
+        if self.repairs > self.futures * self.branches:
+            raise ValueError("repair budget exceeds futures times branches")
+        if self.fresh_topk > 1 and self.fresh_repairs:
+            raise ValueError("fresh_topk and fresh_repairs are alternative fresh policies")
+        if self.draft_vocab_path is not None and self.draft_vocab_limit is None:
+            raise ValueError("draft_vocab_path requires draft_vocab_limit")
+        if self.overlap_commit and not self.overlap_features:
+            raise ValueError("overlap_commit requires overlap_features")
+        if self.device_path and not self.overlap_commit:
+            raise ValueError("device_path requires overlap_commit")
+        if self.graph_sampler and not (self.overlap_commit and self.fused_inputs):
+            raise ValueError("graph_sampler requires overlap_commit and fused_inputs")
+        if self.rescore_nodes:
+            if self.spine_topk == 1 or self.fresh_repairs or self.tail_topk == 1 or self.late != "wait":
+                raise ValueError("rescore_nodes requires branching spines and tails, no fresh repairs, and late=wait")
+        elif self.spine_topk > 1 and (self.repairs or self.fresh_repairs):
+            raise ValueError("spine_topk without rescoring requires repairs=0 and fresh_repairs=0")
+        if self.tail_topk > 1 and (not self.repairs or not self.tail):
+            raise ValueError("tail_topk requires AR repairs with a nonempty tail")
+        if self.tail_futures and (self.tail_futures >= self.repairs or not self.tail):
+            raise ValueError("tail_futures requires a tail and at least one remaining repair slot")
+        if self.fresh_repairs > self.futures or self.tips > capacity:
+            raise ValueError("fresh repairs must fit the refill batch and tips must fit the tree")
+        if (
+            not self.marginal
+            or any(not 0 < weight <= 1 for weight in self.marginal)
+            or any(a < b for a, b in zip(self.marginal, self.marginal[1:]))
+        ):
+            raise ValueError("repair weights must be positive, <= 1 and nonincreasing")
+
+
+@config
 class DFlexTreeConfig:
     """Revealed-prefix serving for causal DFlex checkpoints."""
 
-    mode: Literal["tree", "ssd"] = "tree"
-    """Verify a packed tree now, or cache successors while verifying one chain."""
+    mode: Literal["tree", "ssd", "repair"] = "tree"
+    """Verify a tree, cache linear successors, or prepare successor trees."""
+    repair: DFlexRepairConfig | None = None
+    """Policy for mode=repair. Pass an empty object to use its defaults."""
     successor_length: int | None = Field(default=None, gt=0)
     """Maximum SSD proposal tokens after the guessed target token (default: block size)."""
     draft_device_index: int | None = Field(default=None, ge=0)
@@ -415,6 +520,8 @@ class DFlexTreeConfig:
     """Insert AR correction candidates, or refill the masked suffix of one block."""
 
     def node_capacity(self, block_size: int) -> int:
+        if self.mode == "repair":
+            return self.max_verify_nodes or (2 * block_size + 1)
         if self.mode == "ssd":
             return block_size
         depth = self.max_verify_depth or block_size
@@ -1871,7 +1978,9 @@ class SpeculativeConfig:
                 )
             if (tree.max_verify_depth or width) > 2 * width:
                 raise ValueError("max_verify_depth exceeds two DFlex blocks")
-            if tree.draft_process and (tree.mode != "ssd" or tree.profile_ssd_rounds):
+            if tree.draft_process and (
+                tree.mode not in ("ssd", "repair") or tree.profile_ssd_rounds
+            ):
                 raise ValueError(
                     "draft_process requires SSD with round profiling disabled"
                 )
@@ -1883,7 +1992,28 @@ class SpeculativeConfig:
                 raise ValueError(
                     "draft_cpu_cores requires draft_process and distinct nonnegative CPU IDs"
                 )
-            if tree.mode == "ssd":
+            if tree.mode != "repair" and tree.repair is not None:
+                raise ValueError("repair policy requires mode=repair")
+            if tree.mode == "repair":
+                if not tree.draft_process or tree.draft_device_index is None:
+                    raise ValueError(
+                        "repair requires draft_process and draft_device_index"
+                    )
+                if tree.repair is None:
+                    raise ValueError("mode=repair requires a repair policy")
+                if (
+                    tree.scoring_method != "ar-prefix"
+                    or tree.redraft_method != "ar-correction"
+                    or not tree.pack_ssd_refill
+                    or not tree.rank_full_block
+                    or tree.always_verify_original
+                    or tree.max_verify_depth is not None
+                    or tree.successor_length is not None
+                    or tree.profile_tree_rounds
+                ):
+                    raise ValueError("repair requires packed full-block AR scoring")
+                tree.repair.validate_budget(width, tree.node_capacity(width))
+            elif tree.mode == "ssd":
                 if (
                     tree.max_verify_depth is not None
                     or tree.max_verify_nodes is not None
