@@ -197,10 +197,55 @@ def test_repair_schedules_packed_rows_but_keeps_draft_width(tmp_path):
     )
     spec._verify_args()
     assert spec.dflex_tree.repair.futures == 3
+    assert not spec.dflex_tree.repair.full_verify_width
     assert spec.num_speculative_tokens == cfg.num_lookahead_tokens == 15
     assert cfg.uniform_decode_query_len == 32
     spec.dflex_tree.max_verify_nodes = 23
     assert cfg.uniform_decode_query_len == 24
+
+
+def test_variable_repair_runs_with_unchanged_verifier_budget(tmp_path):
+    from dataclasses import asdict
+
+    from vllm.config.speculative import DFlexTreeConfig
+
+    cfg = _vllm_config(tmp_path, "dflex")
+    spec = cfg.speculative_config
+    spec.dflex_tree = DFlexTreeConfig(
+        mode="repair",
+        draft_process=True,
+        draft_device_index=1,
+        max_verify_nodes=31,
+        repair=dict(
+            futures=2,
+            tail_futures=12,
+            branches=8,
+            repairs=15,
+            reserve_repairs=True,
+            spine_width=12,
+            spine_topk=3,
+            rescore_nodes=11,
+            tail=15,
+            tail_topk=3,
+            tail_budget=96,
+            tail_min=5,
+            tail_weight=1.8,
+            lazy_tail_trees=True,
+            early_score=True,
+            overlap_lookup=True,
+            overlap_commit=True,
+            overlap_features=True,
+            fresh_topk=4,
+            full_verify_width=True,
+        ),
+    )
+    spec._verify_args()
+    assert cfg.uniform_decode_query_len == 32
+    assert spec.num_speculative_tokens == 15
+    # The dedicated process reconstructs its policy from the serialized tree.
+    worker = DFlexTreeConfig(**json.loads(json.dumps(asdict(spec.dflex_tree))))
+    assert worker.repair == spec.dflex_tree.repair
+    assert worker.repair.repair_min == 4
 
 
 @pytest.mark.parametrize(
@@ -210,6 +255,7 @@ def test_repair_schedules_packed_rows_but_keeps_draft_width(tmp_path):
         ({"max_verify_nodes": 14}, "fresh DFlex block"),
         ({"repair": {"repairs": 10}}, "repair budget"),
         ({"repair": {"tail": 16}}, "block width"),
+        ({"repair": {"full_verify_width": True}}, "branching fresh drafts"),
         ({"repair": {"marginal": [0.25, 1]}}, "nonincreasing"),
         ({"repair": None}, "repair policy"),
         ({"scoring_method": "diffusion-prefix"}, "AR scoring"),

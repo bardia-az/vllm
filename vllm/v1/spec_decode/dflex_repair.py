@@ -175,6 +175,18 @@ def committed_exit(tree, emitted):
     return row, emitted[-1]
 
 
+class DeferredTail(NamedTuple):
+    """Stop-free host predictions owned by the worker until an exact lookup."""
+
+    anchor: int
+    rows: list[list[float]]
+    capacity: int
+    protect: int
+
+    def expand(self) -> TokenTree:
+        return parallel_tree(self.anchor, self.rows, self.capacity, (), self.protect)
+
+
 def rank(tree, scores, count, stops, *, limit=None):
     """Rank absent edges globally using full-softmax mass, including leaf exits."""
     survival = [1.0]
@@ -204,10 +216,14 @@ def rank(tree, scores, count, stops, *, limit=None):
 
 def allocate(policy, futures, alternatives):
     """Share one budget across all futures with a per-future cap."""
+    reserved = []
     pool = []
     weights = policy.marginal
     for i, (future, forks) in enumerate(zip(futures, alternatives, strict=True)):
         for j, fork in enumerate(forks[: policy.branches]):
+            if policy.reserve_repairs and j == 0:
+                reserved.append((i, fork))
+                continue
             if policy.allocation == "weighted":
                 weight = (
                     weights[j]
@@ -220,7 +236,31 @@ def allocate(policy, futures, alternatives):
             else:
                 score = 0.0
             pool.append((-score, j, i, fork))
-    return [(i, fork) for _, _, i, fork in sorted(pool)[: policy.repairs]]
+    remaining = policy.repairs - len(reserved)
+    return reserved + [(i, fork) for _, _, i, fork in sorted(pool)[:remaining]]
+
+
+def tail_widths(policy, futures, jobs, extra):
+    """Allocate spare rows by discounted joint mass in packed refill order."""
+    if policy.tail_budget is None:
+        return policy.tail
+    widths = [policy.repair_min] * len(jobs) + [policy.tail_min] * len(extra)
+    masses = [futures[i].mass * fork.mass for i, fork in jobs]
+    masses.extend(f.mass * policy.tail_weight for f in extra)
+    queue = [
+        (-mass * policy.tail_decay**width, i)
+        for i, (mass, width) in enumerate(zip(masses, widths, strict=True))
+        if width < policy.tail
+    ]
+    heapify(queue)
+    for _ in range(policy.tail_budget - sum(widths)):
+        if not queue:
+            break  # Fewer available exits. Leave the unused graph rows padded.
+        cost, i = heappop(queue)
+        widths[i] += 1
+        if widths[i] < policy.tail:
+            heappush(queue, (cost * policy.tail_decay, i))
+    return widths
 
 
 def prune(policy, capacity, spine, survival, branches, stops, alternatives=()):
@@ -375,7 +415,7 @@ def pack(trees, size, previous=0, histories=None):
     return Forest(tokens, depths, visible, parents, starts, previous)
 
 
-def successors(engine, policy, current, stops, expired, capacity):
+def successors(engine, policy, current, stops, expired, capacity, *, defer_tails=False):
     """Prepare the next trees. The target result is never a scoring input."""
     count = policy.futures + policy.tail_futures
     scores, primary = engine.score([current], count)
@@ -400,7 +440,8 @@ def successors(engine, policy, current, stops, expired, capacity):
         # tokens straight into the next forward without a host round trip.
         scored = combined(primary, paths, anchors, stops) if stops else combined(primary, paths, anchors)
     if scored is None:
-        tokens = engine.refill(primary, paths, anchors, engine.width)
+        width = policy.spine_width or engine.width
+        tokens = engine.refill(primary, paths, anchors, width)
     else:
         tokens, scores, secondary = scored
     keys = [(f.row, f.token) for f in futures]
@@ -440,28 +481,40 @@ def successors(engine, policy, current, stops, expired, capacity):
         )
         survival.append(alive)
         alternatives.append(exits)
-    jobs = allocate(policy, [futures[i] for i in eligible], alternatives)
+    leaders = [futures[i] for i in eligible]
+    jobs = allocate(policy, leaders, alternatives)
     if (not jobs and not extra) or (policy.late == "chain" and expired()):
         return result
     # The final pass sees both projected banks. A lower-ranked primary
     # exit needs only its own ancestors in the first bank. This lets it
     # share the refill batch without allocating a second-pass spine.
     jobs = jobs[: policy.repairs - len(extra)]
+    if policy.exit_mass is not None:
+        # Reuse the freed rows for depth, keeping the same conditional repairs.
+        mass = sum(f.mass for f in futures)
+        for i, future in enumerate(extra):
+            if len(futures) + i >= policy.min_exits and mass >= policy.exit_mass:
+                extra = extra[:i]
+                break
+            mass += future.mass
     tails = [[] for _ in jobs]
-    if policy.tail:
+    if policy.tail and (jobs or extra):
         prefixes = [
             secondary.visible[secondary.starts[i] + fork.row] for i, fork in jobs
         ]
         prefixes.extend(current.path(f.row) for f in extra)
         anchors = [fork.token for _, fork in jobs] + [f.token for f in extra]
-        rows = engine.refill(secondary, prefixes, anchors, policy.tail)
+        widths = tail_widths(policy, leaders, jobs, extra)
+        rows = engine.refill(secondary, prefixes, anchors, widths)
         tails = rows[: len(jobs)]
         for future, row in zip(extra, rows[len(jobs) :], strict=True):
-            result[future.row, future.token] = (
-                parallel_tree(future.token, row, capacity, stops, policy.protect)
-                if policy.tail_topk > 1
-                else chain(future.token, row, stops)
-            )
+            if policy.tail_topk == 1:
+                tree = chain(future.token, row, stops)
+            elif defer_tails and policy.lazy_tail_trees and not stops:
+                tree = DeferredTail(future.token, row, capacity, policy.protect)
+            else:
+                tree = parallel_tree(future.token, row, capacity, stops, policy.protect)
+            result[future.row, future.token] = tree
     groups = [[] for _ in eligible]
     for (i, fork), tail in zip(jobs, tails, strict=True):
         groups[i].append((fork, tail))

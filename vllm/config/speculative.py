@@ -391,6 +391,8 @@ class DFlexRepairConfig:
     """Branch directly on the fresh parallel logits instead of rescoring misses."""
     spine_topk: int = Field(default=1, ge=1, le=32)
     """Branch on successor logits. Set rescore_nodes to rank these paths with AR."""
+    spine_width: int | None = Field(default=None, gt=0)
+    """Parallel positions per rescored future. Defaults to the fresh block width."""
     rescore_nodes: int = Field(default=0, ge=0)
     """Candidate nodes per future scored by the second AR pass, excluding the root."""
     device_frontier: bool = False
@@ -399,6 +401,22 @@ class DFlexRepairConfig:
     """Rank multiple continuations after each AR repair using its refill probabilities."""
     tail_futures: int = Field(default=0, ge=0)
     """Use up to this many fourth-pass slots for additional primary exits."""
+    reserve_repairs: bool = False
+    """Give each eligible rescored future its best repair before sharing the rest."""
+    lazy_tail_trees: bool = False
+    """Expand additional exits on exact worker lookup for stop-free fixed widths."""
+    tail_budget: int | None = Field(default=None, gt=0)
+    """Total fourth-pass rows. By default each slot gets exactly tail positions."""
+    tail_min: int = Field(default=1, gt=0)
+    """Minimum positions per extra exit under tail_budget, capped at 4 for repairs."""
+    tail_weight: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    """Relative priority of primary exits versus conditional repairs for spare rows."""
+    tail_decay: float = Field(default=0.72, gt=0, le=1)
+    """Discount per allocated position when sharing spare fourth-pass rows."""
+    exit_mass: float | None = Field(default=None, gt=0, le=1)
+    """Stop adding primary exits at this cumulative mass, keeping min_exits."""
+    min_exits: int = Field(default=1, gt=0)
+    """Minimum total forecasts when using exit_mass and enough exits exist."""
     int8_draft_head: bool = False
     """Use dynamic INT8 for the private full-vocabulary output projection on Ascend."""
     draft_vocab_limit: int | None = Field(default=None, ge=256)
@@ -421,6 +439,8 @@ class DFlexRepairConfig:
     """Keep the existing device parameter buffers on unchanged single-request decode steps."""
     graph_sampler: bool = False
     """Capture the unmodified rejection sampler on eligible full-width greedy requests."""
+    full_verify_width: bool = False
+    """Keep sibling rows near the output limit on stop-free repair requests."""
     device_path: bool = False
     """Find the greedy path from ancestor visibility on device before normal rejection sampling."""
     page_replay: bool = False
@@ -444,6 +464,41 @@ class DFlexRepairConfig:
     ar_limit: int = Field(default=32, gt=0)
     """Maximum private prefix length eligible for a second-pass exit."""
 
+    @property
+    def repair_min(self) -> int:
+        return min(4, self.tail_min)
+
+    def _validate_refill(self, width: int) -> None:
+        if self.spine_width is not None and (
+            not self.rescore_nodes or self.spine_width > width
+        ):
+            raise ValueError("spine_width needs rescoring and must fit the block")
+        slots = self.repairs - self.tail_futures
+        if self.reserve_repairs and slots < self.futures:
+            raise ValueError("reserve_repairs needs one repair per future")
+        if self.lazy_tail_trees and not (
+            self.overlap_lookup and self.tail_futures and self.tail_topk > 1
+        ):
+            raise ValueError(
+                "lazy_tail_trees needs overlap_lookup and branching tail_futures"
+            )
+        if self.tail_budget is not None:
+            minimum = self.repair_min * slots + self.tail_min * self.tail_futures
+            if self.tail_min > self.tail or not (
+                minimum <= self.tail_budget <= self.tail * self.repairs
+            ):
+                raise ValueError("tail_budget must fit the slot minima and tail cap")
+        elif self.tail_min != 1 or self.tail_weight != 1.0 or self.tail_decay != 0.72:
+            raise ValueError("tail_min, tail_weight and tail_decay need tail_budget")
+        if self.exit_mass is not None:
+            if (
+                not self.tail_futures
+                or self.min_exits > self.futures + self.tail_futures
+            ):
+                raise ValueError("exit_mass needs enough tail_futures for min_exits")
+        elif self.min_exits != 1:
+            raise ValueError("min_exits needs exit_mass")
+
     def validate_budget(self, width: int, capacity: int) -> None:
         if capacity < width:
             raise ValueError("max_verify_nodes must fit one fresh DFlex block")
@@ -453,6 +508,8 @@ class DFlexRepairConfig:
             raise ValueError("repair budget exceeds futures times branches")
         if self.fresh_topk > 1 and self.fresh_repairs:
             raise ValueError("fresh_topk and fresh_repairs are alternative fresh policies")
+        if self.full_verify_width and self.fresh_topk == 1:
+            raise ValueError("full_verify_width requires branching fresh drafts")
         if self.int8_draft_head and self.draft_vocab_limit is not None:
             raise ValueError("int8_draft_head requires the full draft vocabulary")
         if self.draft_vocab_path is not None and self.draft_vocab_limit is None:
@@ -484,6 +541,7 @@ class DFlexRepairConfig:
             raise ValueError("tail_topk requires AR repairs with a nonempty tail")
         if self.tail_futures and (self.tail_futures >= self.repairs or not self.tail):
             raise ValueError("tail_futures requires a tail and at least one remaining repair slot")
+        self._validate_refill(width)
         if self.fresh_repairs > self.futures or self.tips > capacity:
             raise ValueError("fresh repairs must fit the refill batch and tips must fit the tree")
         if (

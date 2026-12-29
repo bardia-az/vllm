@@ -5,6 +5,7 @@ import pytest
 
 from vllm.config.speculative import DFlexRepairConfig
 from vllm.v1.spec_decode.dflex_repair import (
+    DeferredTail,
     Exit,
     RequestHistory,
     Scores,
@@ -18,6 +19,7 @@ from vllm.v1.spec_decode.dflex_repair import (
     rank,
     repair_fresh,
     successors,
+    tail_widths,
     unpack_tree,
 )
 
@@ -156,6 +158,50 @@ def test_shared_repair_budget(allocation, expected):
     assert [i for i, _ in allocate(policy, futures, forks)] == expected
 
 
+def test_reserved_repairs_share_remaining_slots_by_joint_mass():
+    policy = DFlexRepairConfig(
+        futures=2, branches=3, repairs=3, reserve_repairs=True, allocation="joint"
+    )
+    first = [Exit(0, 7, 0.4), Exit(1, 8, 0.3), Exit(2, 9, 0.2)]
+    second = [Exit(0, 10, 0.05)]
+    futures = [Exit(0, 5, 0.9), Exit(0, 6, 0.1)]
+    assert allocate(policy, futures, [first, second]) == [
+        (0, first[0]), (1, second[0]), (0, first[1])
+    ]
+    assert allocate(policy, futures, [first, []]) == [(0, f) for f in first]
+
+
+def test_tail_widths_discount_by_depth_and_leave_excess_padding():
+    policy = DFlexRepairConfig(
+        futures=1, repairs=3, tail_futures=2, tail=4, tail_budget=10,
+        tail_min=2, tail_weight=2, tail_decay=0.5,
+    )
+    policy.validate_budget(5, 9)
+    leaders = [Exit(0, 2, 0.8)]
+    jobs = [(0, Exit(0, 3, 0.2))]
+    extra = [Exit(0, 4, 0.12), Exit(0, 5, 0.01)]
+    assert tail_widths(policy, leaders, jobs, extra) == [4, 4, 2]
+    assert tail_widths(policy, leaders, jobs, []) == [4]
+    assert tail_widths(policy, leaders, [], extra) == [4, 4]
+
+
+@pytest.mark.parametrize(
+    "options,reason",
+    [
+        (dict(spine_width=16), "spine_width"),
+        (dict(reserve_repairs=True, tail_futures=5), "reserve_repairs"),
+        (dict(lazy_tail_trees=True), "lazy_tail_trees"),
+        (dict(tail_min=5, tail_futures=2, tail_budget=25), "tail_budget"),
+        (dict(tail_budget=61), "tail_budget"),
+        (dict(tail_weight=1.8), "tail_budget"),
+        (dict(exit_mass=0.92, tail_futures=1, min_exits=5), "min_exits"),
+    ],
+)
+def test_invalid_successor_budgets(options, reason):
+    with pytest.raises(ValueError, match=reason):
+        DFlexRepairConfig(**options).validate_budget(15, 31)
+
+
 class Example:
     width = 5
 
@@ -253,6 +299,51 @@ def test_extra_exits_require_refill_capacity():
         DFlexRepairConfig(tail_futures=6).validate_budget(15, 31)
     with pytest.raises(ValueError, match="tail_futures"):
         DFlexRepairConfig(tail_futures=1, tail=0).validate_budget(15, 31)
+
+
+@pytest.mark.parametrize("stops", [(), (19,)])
+def test_leader_and_extra_exit_share_rows_without_sharing_history(stops):
+    class Forecast:
+        width = 5
+
+        def score(self, trees, count, prior=None, prefixes=None):
+            (tree,) = trees
+            if prior is None:
+                choices = [(11, 0.8), (12, 0.12), (13, 0.05), (14, 0.03)]
+                return [Scores([choices], [1])], pack(trees, 10)
+            assert tree.parents == [-1, 0, 1, 0]
+            scores = Scores([[(20, 0.1)], [], [], []], [1, 0.7, 0.7, 0.2])
+            return [scores], pack(trees, 4, len(prior.tokens), prefixes)
+
+        def refill(self, bank, paths, tokens, width):
+            if not bank.previous:
+                assert tokens == [11] and width == 2
+                return [[[0.7, 0.2, 7, 8], [0.7, 0.2, 9, 10]]]
+            assert tokens == [20, 12] and paths == [[0, 10], [0]]
+            assert width == [3, 5]
+            return [[[0.8, 0.2, 18, 19]] * n for n in width]
+
+    policy = DFlexRepairConfig(
+        futures=1, repairs=4, branches=4, tail_futures=3, tail=5,
+        tail_min=2, tail_weight=1.8, tail_budget=8, tail_topk=2,
+        exit_mass=0.75, min_exits=2, spine_topk=2, spine_width=2,
+        rescore_nodes=3, lazy_tail_trees=True, early_score=True,
+        overlap_lookup=True, overlap_commit=True, overlap_features=True, fresh_topk=4,
+    )
+    policy.validate_budget(5, 9)
+    args = Forecast(), policy, chain(1, [], ()), stops, lambda: False, 9
+    eager = successors(*args)
+    result = successors(*args, defer_tails=True)
+    assert set(result) == {(0, 11), (0, 12)}
+    assert 20 in result[0, 11].tokens
+    tail = result[0, 12]
+    if stops:
+        assert 19 not in tail.tokens
+    else:
+        assert isinstance(tail, DeferredTail)
+        tail = tail.expand()
+    assert tail.tokens == eager[0, 12].tokens
+    assert tail.parents == eager[0, 12].parents
 
 
 @pytest.mark.parametrize("stops,expected", [((), 1), ({"Z"}, 0)])
