@@ -5,6 +5,7 @@ import pytest
 
 from vllm.config.speculative import DFlexRepairConfig
 from vllm.v1.spec_decode.dflex_repair import (
+    DeferredCorrection,
     DeferredTail,
     Exit,
     RequestHistory,
@@ -18,6 +19,7 @@ from vllm.v1.spec_decode.dflex_repair import (
     prune,
     rank,
     repair_fresh,
+    spine_widths,
     successors,
     tail_widths,
     unpack_tree,
@@ -169,6 +171,97 @@ def test_reserved_repairs_share_remaining_slots_by_joint_mass():
         (0, first[0]), (1, second[0]), (0, first[1])
     ]
     assert allocate(policy, futures, [first, []]) == [(0, f) for f in first]
+
+
+def test_spines_share_a_total_budget_by_ranked_mass():
+    exits = [Exit(0, i, p) for i, p in enumerate((0.42, 0.28, 0.21, 0.09))]
+    assert spine_widths(exits, 28, 15) == [12, 8, 6, 2]
+    assert spine_widths(exits[:1], 28, 15) == [15]
+    assert spine_widths([Exit(0, i, 0.5) for i in range(2)], 5, 4) == [3, 2]
+
+
+@pytest.mark.parametrize(
+    "allocation,expected",
+    [("harmonic", [15, 5, 3, 4]), ("calibrated", [13, 6, 2, 6])],
+)
+def test_compact_tail_minima_and_spare_row_priority(allocation, expected):
+    futures = [Exit(0, 1, 0.65), Exit(0, 2, 0.25)]
+    jobs = [
+        (0, Exit(3, 8, 0.65)),
+        (1, Exit(2, 6, 0.4)),
+        (0, Exit(4, 5, 0.1)),
+    ]
+    extra = [Exit(2, 99, 0.08)]
+    policy = DFlexRepairConfig(
+        futures=2,
+        repairs=4,
+        tail_futures=1,
+        reserve_repairs=True,
+        tail_min=3,
+        tail=15,
+        tail_budget=10,
+        tail_allocation=allocation,
+    )
+    policy.validate_budget(15, 27)
+    assert tail_widths(policy, futures, jobs, extra) == [3, 3, 1, 3]
+    policy.tail_budget = 27
+    assert tail_widths(policy, futures, jobs, extra) == expected
+    assert tail_widths(policy, futures, jobs[:1], []) == [15]
+
+
+def test_harmonic_tails_match_spines_for_equal_minima_and_joint_masses():
+    policy = DFlexRepairConfig(
+        futures=2,
+        repairs=3,
+        tail_futures=1,
+        reserve_repairs=True,
+        tail=6,
+        tail_budget=11,
+        tail_allocation="harmonic",
+    )
+    policy.validate_budget(15, 27)
+    futures = [Exit(0, 1, 0.5), Exit(0, 2, 0.25)]
+    jobs = [(0, Exit(1, 3, 0.5)), (1, Exit(2, 4, 0.5))]
+    backup = Exit(0, 5, 0.125)
+    # The last row breaks a tie between the second repair and the backup.
+    joint = [Exit(1, 3, 0.25), Exit(2, 4, 0.125), backup]
+    widths = tail_widths(policy, futures, jobs, [backup])
+    assert widths == spine_widths(joint, 11, 6) == [6, 3, 2]
+
+
+@pytest.mark.parametrize(
+    "options,reason",
+    [
+        (dict(spine_budget=2), "spine_budget"),
+        (dict(spine_budget=46), "spine_budget"),
+        (dict(spine_budget=28, spine_width=10), "spine_budget"),
+        (dict(spine_budget=28, fresh_repairs=1), "spine_budget"),
+        (dict(lazy_repair_trees=True), "lazy_tail_trees"),
+        (dict(tail_allocation="harmonic"), "reserve_repairs"),
+        (
+            dict(
+                tail_allocation="harmonic",
+                reserve_repairs=True,
+                tail_budget=20,
+                draft_vocab_limit=4096,
+            ),
+            "full unmodified",
+        ),
+        (dict(tail_allocation="calibrated"), "reserve_repairs"),
+        (
+            dict(
+                tail_allocation="calibrated",
+                reserve_repairs=True,
+                tail_budget=20,
+                draft_vocab_limit=4096,
+            ),
+            "full unmodified",
+        ),
+    ],
+)
+def test_compact_refill_constraints(options, reason):
+    with pytest.raises(ValueError, match=reason):
+        DFlexRepairConfig(**options).validate_budget(15, 27)
 
 
 def test_tail_widths_discount_by_depth_and_leave_excess_padding():
@@ -344,6 +437,47 @@ def test_leader_and_extra_exit_share_rows_without_sharing_history(stops):
         tail = tail.expand()
     assert tail.tokens == eager[0, 12].tokens
     assert tail.parents == eager[0, 12].parents
+
+
+@pytest.mark.parametrize("allocation", ["harmonic", "calibrated"])
+def test_compact_lookup_defers_leaders_and_backups_with_stops(allocation):
+    class Forecast:
+        width = 5
+
+        def score(self, trees, count, prior=None, prefixes=None):
+            if prior is None:
+                return [Scores([[(11, 0.8), (12, 0.2)]], [1])], pack(trees, 10)
+            assert trees[0].tokens == [11, 7]
+            scores = Scores([[(20, 0.1)], []], [1, 0.7])
+            return [scores], pack(trees, 4, len(prior.tokens), prefixes)
+
+        def refill(self, bank, paths, tokens, width):
+            if not bank.previous:
+                assert width == [3]
+                return [[7, 19, 8]]
+            assert tokens == [20, 12] and paths == [[0, 10], [0]]
+            return [[[0.8, 0.2, 18, 19]] * n for n in width]
+
+    policy = DFlexRepairConfig(
+        futures=1, repairs=2, branches=2, tail_futures=1, tail=5,
+        tail_budget=8, tail_min=2, tail_topk=2, reserve_repairs=True,
+        tail_allocation=allocation, spine_budget=3, lazy_tail_trees=True,
+        lazy_repair_trees=True, early_score=True, overlap_lookup=True,
+        overlap_commit=True, overlap_features=True, fresh_topk=4,
+    )
+    policy.validate_budget(5, 9)
+    stops = {19}
+    args = Forecast(), policy, chain(1, [], ()), stops, lambda: False, 9
+    eager = successors(*args)
+    lazy = successors(*args, defer_tails=True)
+    assert isinstance(lazy[0, 11], DeferredCorrection)
+    assert isinstance(lazy[0, 12], DeferredTail)
+    stops.clear()
+    for key, pending in lazy.items():
+        tree = pending.expand()
+        assert 19 not in tree.tokens
+        assert tree.tokens == eager[key].tokens
+        assert tree.parents == eager[key].parents
 
 
 @pytest.mark.parametrize("stops,expected", [((), 1), ({"Z"}, 0)])

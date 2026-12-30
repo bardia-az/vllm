@@ -3,7 +3,7 @@
 
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
-from math import isfinite
+from math import exp, isfinite, log
 from typing import NamedTuple
 
 from .dflex_tree import TokenTree
@@ -176,15 +176,33 @@ def committed_exit(tree, emitted):
 
 
 class DeferredTail(NamedTuple):
-    """Stop-free host predictions owned by the worker until an exact lookup."""
+    """Host predictions owned by the worker until an exact lookup."""
 
     anchor: int
     rows: list[list[float]]
     capacity: int
     protect: int
+    stops: tuple[int, ...] = ()
 
     def expand(self) -> TokenTree:
-        return parallel_tree(self.anchor, self.rows, self.capacity, (), self.protect)
+        return parallel_tree(
+            self.anchor, self.rows, self.capacity, self.stops, self.protect
+        )
+
+
+class DeferredCorrection(NamedTuple):
+    """A scored leader and its conditional repairs, local to the draft worker."""
+
+    policy: object
+    capacity: int
+    spine: TokenTree
+    survival: list[float]
+    branches: list[tuple[Exit, list[list[float]]]]
+    stops: tuple[int, ...]
+    alternatives: list[Exit]
+
+    def expand(self) -> TokenTree:
+        return branch_tails(*self)
 
 
 def rank(tree, scores, count, stops, *, limit=None):
@@ -240,12 +258,103 @@ def allocate(policy, futures, alternatives):
     return reserved + [(i, fork) for _, _, i, fork in sorted(pool)[:remaining]]
 
 
+def _harmonic_widths(
+    masses: list[float], widths: list[int], budget: int, cap: int
+) -> list[int]:
+    """Extend the reserved widths by mass / next depth, breaking ties in pack order."""
+    queue = [
+        (-mass / (n + 1), i)
+        for i, (mass, n) in enumerate(zip(masses, widths, strict=True))
+        if n < cap
+    ]
+    heapify(queue)
+    for _ in range(budget - sum(widths)):
+        if not queue:
+            break
+        _, i = heappop(queue)
+        widths[i] += 1
+        if widths[i] < cap:
+            heappush(queue, (-masses[i] / (widths[i] + 1), i))
+    return widths
+
+
+def spine_widths(futures: list[Exit], budget: int, cap: int) -> list[int]:
+    """Reserve one row per ranked exit before extending the provisional chains."""
+    return _harmonic_widths([f.mass for f in futures], [1] * len(futures), budget, cap)
+
+
+# Binomial fits on 1,359 Run A development visits. Features are intercept,
+# log exit mass, log conditional mass, fork row and the backup indicator.
+_FORK_USE = (
+    0.05222444160865242, 1.0253627468110513, 1.0750824925729119,
+    0.059556712726030414, 0.09653905985103238,
+)
+_CONTINUATION = (
+    1.6072259508015463, -0.12170845582608233, 0.5460053318053555,
+    0.031952848737493614, -0.4351553512374656,
+)
+
+
+def _tail_value(future: Exit, fork: Exit | None) -> tuple[float, float]:
+    # rank() excludes zero-mass exits. A backup starts at the primary exit.
+    log_p = log(future.mass)
+    log_q = log(fork.mass) if fork is not None else 0.0
+    row = fork.row if fork is not None else 0
+
+    def probability(weights):
+        bias, primary, conditional, depth, backup = weights
+        z = bias + log_p * primary + log_q * conditional + row * depth
+        if fork is None:
+            z += backup
+        try:
+            return 1.0 / (1.0 + exp(-z))
+        except OverflowError:
+            return 0.0
+
+    return probability(_FORK_USE), probability(_CONTINUATION)
+
+
+def _calibrated_widths(policy, futures, jobs, extra, widths):
+    values = [_tail_value(futures[i], fork) for i, fork in jobs]
+    values.extend(_tail_value(f, None) for f in extra)
+
+    # A token at depth d is useful only if the fork is taken and survives d steps.
+    queue = [
+        (-use * survival ** (n + 1), i)
+        for i, ((use, survival), n) in enumerate(zip(values, widths, strict=True))
+        if n < policy.tail
+    ]
+    heapify(queue)
+    for _ in range(policy.tail_budget - sum(widths)):
+        if not queue:
+            break
+        value, i = heappop(queue)
+        widths[i] += 1
+        if widths[i] < policy.tail:
+            heappush(queue, (value * values[i][1], i))
+    return widths
+
+
 def tail_widths(policy, futures, jobs, extra):
-    """Allocate spare rows by discounted joint mass in packed refill order."""
+    """Allocate spare rows in packed refill order."""
     if policy.tail_budget is None:
         return policy.tail
-    widths = [policy.repair_min] * len(jobs) + [policy.tail_min] * len(extra)
+    if policy.tail_allocation == "discounted":
+        widths = [policy.repair_min] * len(jobs)
+    else:
+        # Reserve a standalone continuation for the first repair per leader.
+        covered = set()
+        widths = []
+        for i, _ in jobs:
+            widths.append(1 if i in covered else policy.repair_min)
+            covered.add(i)
+    widths.extend([policy.tail_min] * len(extra))
+    if policy.tail_allocation == "calibrated":
+        return _calibrated_widths(policy, futures, jobs, extra, widths)
     masses = [futures[i].mass * fork.mass for i, fork in jobs]
+    if policy.tail_allocation == "harmonic":
+        masses.extend(f.mass for f in extra)
+        return _harmonic_widths(masses, widths, policy.tail_budget, policy.tail)
     masses.extend(f.mass * policy.tail_weight for f in extra)
     queue = [
         (-mass * policy.tail_decay**width, i)
@@ -426,21 +535,29 @@ def successors(engine, policy, current, stops, expired, capacity, *, defer_tails
         return {}
     paths = [current.path(f.row) for f in futures]
     anchors = [f.token for f in futures]
+    widths = None
+    if policy.spine_budget is not None:
+        widths = spine_widths(futures, policy.spine_budget, engine.width)
     combined = getattr(engine, "refill_and_score", None)
     scored = None
     if (
         combined is not None
         and policy.repairs
         and (not policy.rescore_nodes or getattr(engine, "tree_handoff", False))
-        and (not stops or getattr(engine, "tree_handoff", False))
+        and (not stops or widths is not None or getattr(engine, "tree_handoff", False))
         and policy.late == "wait"
         and all(len(path) < policy.ar_limit for path in paths)
     ):
         # The next AR layout is already known. The backend can pass draft
         # tokens straight into the next forward without a host round trip.
-        scored = combined(primary, paths, anchors, stops) if stops else combined(primary, paths, anchors)
+        if widths is not None:
+            scored = combined(primary, paths, anchors, stops, widths=widths)
+        elif stops:
+            scored = combined(primary, paths, anchors, stops)
+        else:
+            scored = combined(primary, paths, anchors)
     if scored is None:
-        width = policy.spine_width or engine.width
+        width = widths or policy.spine_width or engine.width
         tokens = engine.refill(primary, paths, anchors, width)
     else:
         tokens, scores, secondary = scored
@@ -510,8 +627,12 @@ def successors(engine, policy, current, stops, expired, capacity, *, defer_tails
         for future, row in zip(extra, rows[len(jobs) :], strict=True):
             if policy.tail_topk == 1:
                 tree = chain(future.token, row, stops)
-            elif defer_tails and policy.lazy_tail_trees and not stops:
-                tree = DeferredTail(future.token, row, capacity, policy.protect)
+            elif defer_tails and policy.lazy_tail_trees and (
+                not stops or policy.lazy_repair_trees
+            ):
+                tree = DeferredTail(
+                    future.token, row, capacity, policy.protect, tuple(stops)
+                )
             else:
                 tree = parallel_tree(future.token, row, capacity, stops, policy.protect)
             result[future.row, future.token] = tree
@@ -520,6 +641,12 @@ def successors(engine, policy, current, stops, expired, capacity, *, defer_tails
         groups[i].append((fork, tail))
     for i, group in enumerate(groups):
         if group or policy.tips or policy.rescore_nodes:
+            if defer_tails and policy.lazy_repair_trees:
+                result[keys[eligible[i]]] = DeferredCorrection(
+                    policy, capacity, selected[i], survival[i], group,
+                    tuple(stops), alternatives[i],
+                )
+                continue
             select = branch_tails if policy.tail_topk > 1 else prune
             result[keys[eligible[i]]] = select(
                 policy, capacity, selected[i], survival[i], group, stops, alternatives[i]

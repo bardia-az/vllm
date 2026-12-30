@@ -393,6 +393,10 @@ class DFlexRepairConfig:
     """Branch on successor logits. Set rescore_nodes to rank these paths with AR."""
     spine_width: int | None = Field(default=None, gt=0)
     """Parallel positions per rescored future. Defaults to the fresh block width."""
+    spine_budget: int | None = Field(default=None, gt=0)
+    """Share this many provisional positions by exit mass across linear spines."""
+    ar_topk: int | None = Field(default=None, gt=0)
+    """Cap candidates per causal row after softmax, before excluding known edges."""
     rescore_nodes: int = Field(default=0, ge=0)
     """Candidate nodes per future scored by the second AR pass, excluding the root."""
     device_frontier: bool = False
@@ -404,11 +408,16 @@ class DFlexRepairConfig:
     reserve_repairs: bool = False
     """Give each eligible rescored future its best repair before sharing the rest."""
     lazy_tail_trees: bool = False
-    """Expand additional exits on exact worker lookup for stop-free fixed widths."""
+    """Expand additional exits on exact worker lookup for fixed widths."""
+    lazy_repair_trees: bool = False
+    """Also defer leader trees and retain stop exclusions for both kinds of exit."""
     tail_budget: int | None = Field(default=None, gt=0)
     """Total fourth-pass rows. By default each slot gets exactly tail positions."""
+    tail_allocation: Literal["discounted", "harmonic", "calibrated"] = "discounted"
+    """Rank spare rows by discounted mass, mass per next depth or the Run A fit."""
     tail_min: int = Field(default=1, gt=0)
-    """Minimum positions per extra exit under tail_budget, capped at 4 for repairs."""
+    """Minimum per backup, capped at 4 for repairs. Harmonic and calibrated
+    allocation reserve this minimum only for the first repair of each leader."""
     tail_weight: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     """Relative priority of primary exits versus conditional repairs for spare rows."""
     tail_decay: float = Field(default=0.72, gt=0, le=1)
@@ -469,6 +478,17 @@ class DFlexRepairConfig:
         return min(4, self.tail_min)
 
     def _validate_refill(self, width: int) -> None:
+        if self.spine_budget is not None:
+            if not self.futures <= self.spine_budget <= self.futures * width:
+                raise ValueError("spine_budget must fit one to a full block per future")
+            if (
+                self.spine_width is not None
+                or self.spine_topk != 1
+                or self.rescore_nodes
+                or self.fresh_repairs
+                or not self.repairs
+            ):
+                raise ValueError("spine_budget requires linear spines and AR repairs")
         if self.spine_width is not None and (
             not self.rescore_nodes or self.spine_width > width
         ):
@@ -482,8 +502,27 @@ class DFlexRepairConfig:
             raise ValueError(
                 "lazy_tail_trees needs overlap_lookup and branching tail_futures"
             )
+        if self.lazy_repair_trees and not self.lazy_tail_trees:
+            raise ValueError("lazy_repair_trees requires lazy_tail_trees")
+        repair_rows = self.repair_min * slots
+        if self.tail_allocation in ("harmonic", "calibrated"):
+            if self.tail_budget is None or not self.reserve_repairs:
+                raise ValueError(
+                    f"{self.tail_allocation} tails need tail_budget and reserve_repairs"
+                )
+            if self.int8_draft_head or self.draft_vocab_limit is not None:
+                raise ValueError(
+                    f"{self.tail_allocation} tails require the full unmodified "
+                    "draft head"
+                )
+            if self.tail_weight != 1.0 or self.tail_decay != 0.72:
+                raise ValueError(
+                    "tail_weight and tail_decay apply only to discounted tails"
+                )
+            # Only the first repair per leader needs a standalone continuation.
+            repair_rows = slots + (self.repair_min - 1) * self.futures
         if self.tail_budget is not None:
-            minimum = self.repair_min * slots + self.tail_min * self.tail_futures
+            minimum = repair_rows + self.tail_min * self.tail_futures
             if self.tail_min > self.tail or not (
                 minimum <= self.tail_budget <= self.tail * self.repairs
             ):
